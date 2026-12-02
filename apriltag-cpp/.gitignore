@@ -1,0 +1,7 @@
+/build*/
+/config.json
+/config.json.*
+/config.pre-*.json
+/backups/
+/reports/
+*.tar.gz

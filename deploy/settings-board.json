@@ -1,0 +1,23 @@
+{
+  "quad_decimate": 2.0,
+  "detector_threads": 4,
+  "capture_format": "MJPG",
+  "jpeg_quality": 80,
+  "camera_index": 0,
+  "width": 640,
+  "height": 360,
+  "fps": 30,
+  "tag_size_m": 0.2,
+  "fx": 1280.0,
+  "fy": 1280.0,
+  "cx": 640.0,
+  "cy": 360.0,
+  "calibrated": false,
+  "distortion": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ]
+}

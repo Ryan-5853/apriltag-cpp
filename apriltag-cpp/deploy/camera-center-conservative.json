@@ -1,0 +1,97 @@
+{
+  "landing": {
+    "camera_rpy_deg": [
+      0.0,
+      0.0,
+      90.0
+    ],
+    "camera_origin_pad_mm": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "cg_offset_pad_mm": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "target_pad_mm": [
+      2.4475943365643107,
+      9.751402392008194,
+      300.0
+    ],
+    "yaw_reference": "visual_hold",
+    "yaw_target_deg": 0.0,
+    "pad_x_heading_deg": 0.0,
+    "attitude_timeout_s": 0.25,
+    "yaw_alignment_tau_s": 0.3,
+    "yaw_alignment_max_jump_deg": 20.0,
+    "hover_thrust": 0.3,
+    "thrust_min": 0.24,
+    "thrust_max": 0.36,
+    "thrust_slew_per_s": 0.06,
+    "thrust_model_confirmed": true,
+    "kp": [
+      0.45,
+      0.45,
+      0.4
+    ],
+    "ki": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "kd": [
+      0.05,
+      0.05,
+      0.05
+    ],
+    "velocity_kp": [
+      1.5,
+      1.5,
+      2.0
+    ],
+    "velocity_ki": [
+      0.0,
+      0.0,
+      0.15
+    ],
+    "velocity_kd": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "integral_limit_m_s": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "velocity_integral_limit_m_s2": [
+      0.0,
+      0.0,
+      0.3
+    ],
+    "deadband_mm": [
+      5.0,
+      5.0,
+      8.0
+    ],
+    "filter_tau_s": 0.12,
+    "velocity_derivative_tau_s": 0.15,
+    "max_speed_xy_m_s": 0.12,
+    "max_speed_z_m_s": 0.08,
+    "max_accel_m_s2": 0.2,
+    "accel_xy_limit_m_s2": 0.4,
+    "accel_z_limit_m_s2": 0.5,
+    "jerk_limit_m_s3": 0.6,
+    "max_tilt_deg": 5.0,
+    "control_hz": 50,
+    "warmup_s": 2.0,
+    "stable_frames": 30,
+    "max_age_ms": 100.0,
+    "max_position_jump_mm": 80.0,
+    "workspace_radius_mm": 250.0,
+    "min_height_mm": 150.0,
+    "max_height_mm": 600.0
+  }
+}

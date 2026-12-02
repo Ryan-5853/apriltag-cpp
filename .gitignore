@@ -1,0 +1,34 @@
+# 本地 Python 环境与缓存
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.deploy-tools/
+
+# Python 运行配置与板卡扩展
+/settings.json
+/calibration.json
+/native/*.so
+/native/*.so.tmp
+
+# 诊断输出、打包文件和本机工具
+/output/
+/tmp/
+/benchmark-*.json
+/*.tar.gz
+/*-webui.png
+/board-snapshot.jpg
+*.log
+/camera-calibration-gui/
+/启动棋盘格标定.bat
+
+# 凭据和本地覆盖
+.env
+.env.*
+!.env.example
+.ssh/
+id_ed25519*
+id_rsa*
+*.pem
+*.key

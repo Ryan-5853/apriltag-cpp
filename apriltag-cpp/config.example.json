@@ -1,0 +1,81 @@
+{
+  "camera_index": 0,
+  "width": 640,
+  "height": 480,
+  "fps": 400,
+  "capture_format": "YUY2",
+  "exposure_mode": "manual",
+  "exposure_ms": 1.0,
+  "exposure_dynamic_framerate": "off",
+  "tag_size_m": 0.05,
+  "calibrated": false,
+  "fx": 640.0,
+  "fy": 640.0,
+  "cx": 320.0,
+  "cy": 240.0,
+  "distortion": [
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "quad_decimate": 3,
+  "detector_threads": 3,
+  "roi_enabled": true,
+  "background_discovery": true,
+  "discovery_cpu": 1,
+  "roi_full_scan_interval": 10,
+  "jpeg_quality": 80,
+  "preview_fps": 15,
+  "bind_cores": true,
+  "realtime_scheduling": false,
+  "capture_cpu": 2,
+  "detect_cpu": 3,
+  "worker_cpus": [
+    4,
+    5,
+    6
+  ],
+  "publish_cpu": 7,
+  "preview_cpu": 0,
+  "web_cpus": [
+    0
+  ],
+  "landing": {
+    "extrinsics_confirmed": false,
+    "camera_rpy_deg": [
+      0,
+      0,
+      0
+    ],
+    "camera_origin_pad_mm": [
+      0,
+      0,
+      0
+    ],
+    "cg_offset_pad_mm": [
+      0,
+      0,
+      0
+    ],
+    "target_tag_id": 0,
+    "target_pad_mm": [
+      0,
+      0,
+      300
+    ],
+    "ned_alignment_confirmed": false,
+    "pad_x_heading_deg": 0,
+    "serial_enabled": false,
+    "serial_device": "/dev/ttyS3",
+    "serial_baud": 115200,
+    "attitude_control_confirmed": false,
+    "thrust_model_confirmed": false,
+    "hover_thrust": 0.5,
+    "yaw_target_deg": 0.0
+  },
+  "detection_workers": 2,
+  "detection_timeout_ms": 30.0,
+  "preview_overlay_timeout_ms": 100.0
+}

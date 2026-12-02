@@ -1,0 +1,318 @@
+[
+  {
+    "index": 0,
+    "name": "ryan的Xiaomi 17 Pro Max（后置）",
+    "selected": false
+  },
+  {
+    "index": 1,
+    "name": "ryan的Xiaomi 17 Pro Max（前置）",
+    "selected": false
+  },
+  {
+    "index": 2,
+    "name": "组合摄像头",
+    "selected": false
+  },
+  {
+    "index": 3,
+    "name": "XiaoMi WebCam",
+    "selected": false
+  },
+  {
+    "index": 4,
+    "name": "USB Camera",
+    "selected": true,
+    "device_path": "\\\\?\\usb#vid_0c45&pid_636b&mi_00#6&315a9f63&0&0000#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\\global",
+    "modes": [
+      {
+        "width": 1024,
+        "height": 576,
+        "format": "MJPG",
+        "default_fps": 30.0,
+        "max_fps": 30.0,
+        "min_fps": 5.0
+      },
+      {
+        "width": 1024,
+        "height": 576,
+        "format": "YUY2",
+        "default_fps": 10.0,
+        "max_fps": 10.0,
+        "min_fps": 10.0
+      },
+      {
+        "width": 1280,
+        "height": 720,
+        "format": "MJPG",
+        "default_fps": 1.0,
+        "max_fps": 1.0,
+        "min_fps": 1.0
+      },
+      {
+        "width": 1280,
+        "height": 720,
+        "format": "MJPG",
+        "default_fps": 30.0,
+        "max_fps": 30.0,
+        "min_fps": 5.0
+      },
+      {
+        "width": 1280,
+        "height": 720,
+        "format": "YUY2",
+        "default_fps": 1.0,
+        "max_fps": 1.0,
+        "min_fps": 1.0
+      },
+      {
+        "width": 1280,
+        "height": 720,
+        "format": "YUY2",
+        "default_fps": 10.0,
+        "max_fps": 10.0,
+        "min_fps": 10.0
+      },
+      {
+        "width": 1280,
+        "height": 960,
+        "format": "MJPG",
+        "default_fps": 30.0,
+        "max_fps": 30.0,
+        "min_fps": 5.0
+      },
+      {
+        "width": 1280,
+        "height": 960,
+        "format": "YUY2",
+        "default_fps": 5.0,
+        "max_fps": 5.0,
+        "min_fps": 5.0
+      },
+      {
+        "width": 160,
+        "height": 120,
+        "format": "MJPG",
+        "default_fps": 30.0,
+        "max_fps": 30.0,
+        "min_fps": 5.0
+      },
+      {
+        "width": 160,
+        "height": 120,
+        "format": "YUY2",
+        "default_fps": 25.0,
+        "max_fps": 25.0,
+        "min_fps": 5.0
+      },
+      {
+        "width": 176,
+        "height": 144,
+        "format": "MJPG",
+        "default_fps": 30.0,
+        "max_fps": 30.0,
+        "min_fps": 5.0
+      },
+      {
+        "width": 176,
+        "height": 144,
+        "format": "YUY2",
+        "default_fps": 25.0,
+        "max_fps": 25.0,
+        "min_fps": 5.0
+      },
+      {
+        "width": 1920,
+        "height": 1080,
+        "format": "MJPG",
+        "default_fps": 1.0,
+        "max_fps": 1.0,
+        "min_fps": 1.0
+      },
+      {
+        "width": 1920,
+        "height": 1080,
+        "format": "MJPG",
+        "default_fps": 30.0,
+        "max_fps": 30.0,
+        "min_fps": 5.0
+      },
+      {
+        "width": 1920,
+        "height": 1080,
+        "format": "YUY2",
+        "default_fps": 1.0,
+        "max_fps": 1.0,
+        "min_fps": 1.0
+      },
+      {
+        "width": 1920,
+        "height": 1080,
+        "format": "YUY2",
+        "default_fps": 5.0,
+        "max_fps": 5.0,
+        "min_fps": 5.0
+      },
+      {
+        "width": 320,
+        "height": 180,
+        "format": "MJPG",
+        "default_fps": 1.0,
+        "max_fps": 1.0,
+        "min_fps": 1.0
+      },
+      {
+        "width": 320,
+        "height": 240,
+        "format": "MJPG",
+        "default_fps": 1.0,
+        "max_fps": 1.0,
+        "min_fps": 1.0
+      },
+      {
+        "width": 320,
+        "height": 240,
+        "format": "MJPG",
+        "default_fps": 30.0,
+        "max_fps": 30.0,
+        "min_fps": 5.0
+      },
+      {
+        "width": 320,
+        "height": 240,
+        "format": "YUY2",
+        "default_fps": 25.0,
+        "max_fps": 25.0,
+        "min_fps": 5.0
+      },
+      {
+        "width": 352,
+        "height": 288,
+        "format": "MJPG",
+        "default_fps": 30.0,
+        "max_fps": 30.0,
+        "min_fps": 5.0
+      },
+      {
+        "width": 352,
+        "height": 288,
+        "format": "YUY2",
+        "default_fps": 25.0,
+        "max_fps": 25.0,
+        "min_fps": 5.0
+      },
+      {
+        "width": 640,
+        "height": 360,
+        "format": "MJPG",
+        "default_fps": 1.0,
+        "max_fps": 1.0,
+        "min_fps": 1.0
+      },
+      {
+        "width": 640,
+        "height": 360,
+        "format": "MJPG",
+        "default_fps": 30.0,
+        "max_fps": 30.0,
+        "min_fps": 5.0
+      },
+      {
+        "width": 640,
+        "height": 360,
+        "format": "YUY2",
+        "default_fps": 25.0,
+        "max_fps": 25.0,
+        "min_fps": 5.0
+      },
+      {
+        "width": 640,
+        "height": 480,
+        "format": "MJPG",
+        "default_fps": 1.0,
+        "max_fps": 1.0,
+        "min_fps": 1.0
+      },
+      {
+        "width": 640,
+        "height": 480,
+        "format": "MJPG",
+        "default_fps": 30.0,
+        "max_fps": 30.0,
+        "min_fps": 5.0
+      },
+      {
+        "width": 640,
+        "height": 480,
+        "format": "YUY2",
+        "default_fps": 1.0,
+        "max_fps": 1.0,
+        "min_fps": 1.0
+      },
+      {
+        "width": 640,
+        "height": 480,
+        "format": "YUY2",
+        "default_fps": 25.0,
+        "max_fps": 25.0,
+        "min_fps": 5.0
+      },
+      {
+        "width": 800,
+        "height": 600,
+        "format": "MJPG",
+        "default_fps": 1.0,
+        "max_fps": 1.0,
+        "min_fps": 1.0
+      },
+      {
+        "width": 800,
+        "height": 600,
+        "format": "MJPG",
+        "default_fps": 30.0,
+        "max_fps": 30.0,
+        "min_fps": 5.0
+      },
+      {
+        "width": 800,
+        "height": 600,
+        "format": "YUY2",
+        "default_fps": 10.0,
+        "max_fps": 10.0,
+        "min_fps": 10.0
+      },
+      {
+        "width": 848,
+        "height": 480,
+        "format": "MJPG",
+        "default_fps": 30.0,
+        "max_fps": 30.0,
+        "min_fps": 5.0
+      },
+      {
+        "width": 848,
+        "height": 480,
+        "format": "YUY2",
+        "default_fps": 10.0,
+        "max_fps": 10.0,
+        "min_fps": 10.0
+      },
+      {
+        "width": 960,
+        "height": 540,
+        "format": "MJPG",
+        "default_fps": 30.0,
+        "max_fps": 30.0,
+        "min_fps": 5.0
+      },
+      {
+        "width": 960,
+        "height": 540,
+        "format": "YUY2",
+        "default_fps": 10.0,
+        "max_fps": 10.0,
+        "min_fps": 10.0
+      }
+    ]
+  }
+]

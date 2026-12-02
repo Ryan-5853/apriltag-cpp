@@ -1,0 +1,27 @@
+[Unit]
+Description=AprilTag C++ camera and coordinate service
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/apriltag-cpp
+RuntimeDirectory=apriltag-cpp
+RuntimeDirectoryMode=0700
+Environment=APTAG_LOCK_FREQUENCY=1
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=OMP_NUM_THREADS=1
+ExecStartPre=/opt/apriltag-cpp/scripts/frequency.sh apply
+ExecStart=/opt/apriltag-cpp/build/apriltag-cpp --config /opt/apriltag-cpp/config.json --web-root /opt/apriltag-cpp/web --runtime /run/apriltag-cpp --host 0.0.0.0 --port 5001
+ExecStopPost=/opt/apriltag-cpp/scripts/frequency.sh restore
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+KillMode=control-group
+LimitMEMLOCK=infinity
+LimitRTPRIO=25
+TasksMax=96
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
