@@ -1,6 +1,7 @@
 (() => {
   const get = id => document.getElementById(id);
   const panel = get('loopTracking');
+  const workspacePanel = get('panel-control');
   const source = get('traceSource');
   const span = get('traceWindow');
   const seek = get('traceSeek');
@@ -392,7 +393,7 @@
     ctx.restore();
   }
   function render() {
-    if (!panel.open) return;
+    if (!panel.open || workspacePanel.hidden) return;
     const isLive = source.value === 'live';
     const data = isLive ? pauseSnapshot ?? live : log;
     const range = timeRange();
@@ -524,7 +525,7 @@
   };
   new ResizeObserver(render).observe(plots);
   setInterval(() => {
-    if (!panel.open) return;
+    if (!panel.open || workspacePanel.hidden) return;
     if (source.value === 'live') {
       if (pausedAt == null) render();
     } else if (playStart != null) {

@@ -1,0 +1,19 @@
+.arm-panel { margin-bottom: 16px; }
+.arm-grid { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 20px; }
+.arm-map { position: relative; border: 1px solid var(--border, #344a43); border-radius: 8px; background: #111f1c; }
+.arm-map canvas { display: block; width: 100%; height: auto; }
+.arm-map p { position: absolute; inset: 0; display: grid; place-content: center; margin: 0; pointer-events: none; }
+.arm-map [hidden] { display: none; }
+.arm-height, .arm-import { display: flex; gap: 12px; align-items: end; margin-top: 12px; flex-wrap: wrap; }
+.arm-slider { flex: 1; min-width: 124px; display: grid; gap: 4px; }
+.arm-slider input { width: 100%; padding: 0; }
+.arm-readings { display: grid; grid-template-columns: minmax(130px, .9fr) minmax(0, 1fr); gap: 5px 9px; font-size: 13px; margin: 8px 0 14px; }
+.arm-readings dt { color: var(--muted); }
+.arm-readings dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.arm-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; gap: 10px; border: 0; margin: 10px 0 0; padding: 0; }
+.arm-fields label, .arm-import label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
+.arm-fields :is(input, select) { width: 100%; min-width: 0; }
+.arm-import input { max-width: 100%; }
+@media (max-width: 850px) {
+  .arm-grid { grid-template-columns: minmax(0, 1fr); }
+}

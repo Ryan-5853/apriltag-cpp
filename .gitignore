@@ -4,11 +4,12 @@ venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .deploy-tools/
 
 # Python 运行配置与板卡扩展
 /settings.json
-/calibration.json
 /native/*.so
 /native/*.so.tmp
 
@@ -20,8 +21,17 @@ __pycache__/
 /*-webui.png
 /board-snapshot.jpg
 *.log
+*.tmp
+
+# 独立的棋盘格 GUI 检出目录，导出的标定结果归档到 /calibration/
 /camera-calibration-gui/
 /启动棋盘格标定.bat
+
+# 编辑器与 IDE 本地文件
+.idea/
+.vs/
+CMakeUserPresets.json
+Thumbs.db
 
 # 凭据和本地覆盖
 .env

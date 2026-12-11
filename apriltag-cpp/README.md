@@ -1,18 +1,20 @@
 # AprilTag C++ 独立工程
 
-Linux / C++17；运行时无需 Python、原工程或虚拟环境。支持 USB V4L2 相机、tag36h11、带畸变的 IPPE_SQUARE 位姿、毫米坐标、SSE 坐标输出、可选 MJPEG 预览、性能测试及 CSV/JSON 报告。
+Linux / C++17。主服务支持 USB V4L2 相机、tag36h11、带畸变的 IPPE_SQUARE 位姿、毫米坐标、SSE 坐标输出、可选 MJPEG 预览、性能测试及 CSV/JSON 报告。机械臂标定工作台和工作流导入需要 Python，实时查表和串口控制由 C++ 执行。
 
 新增固定地面相机的停机坪定位、可配置重心偏移、板端位置/速度 PID、板载串口 MAVLink 2 姿态与总推力输出与完整 WebUI 参数。默认目标重心在坪中心上方 300 mm，串口与控制默认关闭；详见 [停机坪控制与 PX4 接入](deploy/landing-control.md)。
 
 当前机腹标签场景采用相机仰视、画面上为北的视觉 NED / 机体 FRD 姿态：预览单独绘制黄色机头箭头与实测 Roll/Pitch/Yaw，机头为 Tag 红绿正轴夹角平分线反向。相机位置表使用飞机 FRD，正常下方相机的 D 为正。安装关系、符号、API 和测量限制见 [机腹标签与仰视 FRD 姿态](deploy/aircraft-frd.md)。旧版水平目标板坐标及曝光对照保留在 [历史相机位置与采集延迟诊断](deploy/camera-position-and-capture.md)，其印刷面朝上的假设不用于当前机腹安装。
 
-新 USB 3.0 摄像头默认使用 640×480、YUYV（配置值 `YUY2`）、400 FPS、手动曝光 1 ms，关闭自动曝光动态帧率；网页预览保持 15 FPS。前后端支持 1～400 FPS。使用 8 个 V4L2 缓冲并排空旧帧，处理结果始终优先最新图像。新相机尚未标定，默认关闭“使用已标定内参”；占位内参仅用于估算，重新标定后再导入。
+示例配置请求 640×480、YUYV（配置值 `YUY2`）、400 FPS 和 1000 μs 手动曝光，网页预览上限为 15 FPS。采集线程使用 8 个 V4L2 缓冲并排空旧帧，优先处理最新图像。示例内参用于估算。31.147 板卡现有服务请求 1280×720、YUY2、120 FPS，配置中启用了相机标定，手动曝光值为 5 ms。相机内参的导入路径和适用条件见 [标定归档](../calibration/README.md)。
+
+当前源码使用 `exposure_us`，加载旧 `exposure_ms` 时会换算为微秒。驱动的曝光档位通常以 100 μs 为单位，界面区分请求值和档位。启用「强光检测模式」后，Tag 检测使用补偿图，预览并排显示原图和补偿图。补偿强度默认 35%，配置项为 `highlight_mode` 和 `highlight_compensation`，模式默认关闭。
 
 相机中心 300 mm 的保守 Offboard 初值、0.30 悬停推力、无磁力计视觉航向桥接与只构造帧的工具，见 [相机中心控制](deploy/camera-center-offboard.md)。
 
 ## 板卡安装与启动
 
-面向当前 8 核 Cortex-A55 板卡。将本目录单独复制到板卡，执行：
+默认绑核布局面向 8 核板卡。将本目录单独复制到板卡后，可按下列步骤安装。若已有旧版 Python 服务占用相机，先停止该服务。
 
 ```sh
 sudo sh scripts/install.sh /opt/apriltag-web/settings.json
@@ -22,9 +24,11 @@ sudo systemctl start apriltag-cpp
 sudo systemctl status apriltag-cpp --no-pager
 ```
 
-WebUI：`http://板卡IP:5001`。配置文件为 `/opt/apriltag-cpp/config.json`，示例配置默认未标定、Tag 黑框边长 50 mm；迁移时保留实际标定与边长，检测工作线程调整为 3。API 坐标为 mm，网页保留三位小数，显示分辨率不等于测量精度。
+打开浏览器访问板卡的 5001 端口。配置文件为 `/opt/apriltag-cpp/config.json`，示例配置默认未标定、Tag 黑框边长 50 mm。迁移会保留实际标定与边长，并将检测工作线程调整为 3。API 坐标以 mm 输出，网页显示三位小数。
 
-WebUI 的「系统日志」复用当前页面收到的坐标流、系统状态、控制、运行诊断和性能数据，同时记录操作与连接错误。点击「开始记录」后保持页面打开，点击「停止并保存」会触发浏览器下载 JSONL。每行包含客户端接收时间和数据来源。板卡无需新增采样、网络请求或日志写盘。
+WebUI 分为「运行总览」「相机与检测」「位置闭环」「诊断与日志」「机械臂标定」五个页签。预览仅在「运行总览」开启时占用视频流。相机与闭环参数分别保存，保存任一组都会启动或重连相机，并停止当前设定值流。
+
+「诊断与日志」中的「系统日志」记录当前页面收到的坐标、控制、运行诊断和性能数据，以及操作和连接错误。点击「开始记录」后可在同一页面切换页签，点击「停止并保存」会下载 JSONL。每行包含客户端接收时间和数据来源。
 
 ```sh
 systemctl restart apriltag-cpp
@@ -90,6 +94,8 @@ MJPEG 采集线程仍使用配置的采集核心和 SCHED_OTHER，避免软件�
 
 启用后台发现并启用 ROI 时，后台持续执行全图搜索，每次处理最新捕获的图像。前台平时跟踪 ROI，重获时以后台候选位置为起点，在当前帧重新检测并计算位姿。无有效候选或验证失败时，本帧返回空检测；全图搜索留给后台。关闭后台发现时，前台使用 `roi_full_scan_interval` 周期扫描，并在局部搜索失败时同步回退。
 
+在相机参数的“检测与坐标发布”中可调整 `roi_margin_scale`（ROI 边距倍率，范围 1–4，默认 1）。它放大跟踪框和后台候选框每侧的留白，用于包住快速移动的标签。调大可能增加检测耗时。候选区域达到全图面积的 85% 时会跳过局部搜索，有后台发现时由后台继续全图搜索。
+
 帧和检测结果使用固定对象池。处理跟不上时，待处理的旧帧会被更近的帧替换。后台全图线程使用普通调度，避免持续满载耗尽实时线程配额。
 
 systemd 启动时保存 cpufreq 原值，将各 policy 的最小/最大请求频率设为硬件最大值，退出时恢复。默认 `SCHED_OTHER`，可以通过配置 `realtime_scheduling` 开启有限优先级的 SCHED_FIFO（需要权限）。CPU affinity 不等于独占核心；系统任务、中断、USB、相机曝光与热降频仍会产生抖动。此工程没有修改启动参数、IRQ 亲和性或关闭温控，因此不保证硬实时。
@@ -102,6 +108,7 @@ systemd 启动时保存 cpufreq 原值，将各 policy 的最小/最大请求频
 
 * `GET /api/coordinates`：最新坐标，毫米；保留显式 `_m` 别名便于兼容。
 * `GET /api/coordinates/stream`：SSE，事件名 `coordinates`，最多 4 个连接。
+* `GET /api/detections/stream`：实时检测 SSE，事件名 `detections`，独立支持 4 个连接。`data` 包含 `stream_id`、`frame_id`、`timestamp` 和 `tags`。每个标签包含 ID、中心 `center_px`、四角 `corners_px`、检测质量及可用时的毫米位姿 `pose`。
 * `GET /api/status`：完整角点、变换矩阵、配置和逐帧耗时。
 * `GET /api/runtime`：真实进程/线程、允许 CPU 列表与 cpufreq 状态。
 * `POST /api/config`：部分更新配置，校验后重连相机；失败恢复旧配置。
@@ -119,8 +126,44 @@ systemd 启动时保存 cpufreq 原值，将各 policy 的最小/最大请求频
 
 预览和统计不参与检测进程的关键路径，但仍共享内存带宽与系统资源。性能应在相同分辨率、曝光、Tag 场景、预热和预览状态下比较；短测的 P99.9 可靠性有限，温度和调度尖峰应做长测验证。
 
-SSE 使用精确的 `text/event-stream` MIME，不附加 charset，避免板卡 cpp-httplib 0.10.x 将其误判为可压缩文本，造成 gzip/Brotli 缓冲；同时开启 TCP_NODELAY。服务运行时可执行 `./build/aptag-http-tests 127.0.0.1 5001`，以浏览器的 gzip/br 请求头验证首事件和持续推送。原生算法与采样测试由 `ctest --test-dir build --output-on-failure` 执行。
+SSE 使用精确的 `text/event-stream` MIME，避免板卡 cpp-httplib 0.10.x 将其误判为可压缩文本并缓冲 gzip/Brotli 输出，同时开启 TCP_NODELAY。服务运行且相机正在采集时，可执行 `./build/aptag-http-tests 127.0.0.1 5001`，以浏览器的 gzip/br 请求头验证首事件和持续推送。原生算法与采样测试由 `ctest --test-dir build --output-on-failure` 执行。
+
+```sh
+curl -N http://192.168.31.147:5001/api/detections/stream
+```
+
+浏览器可以使用 `EventSource('/api/detections/stream')`，通过 `addEventListener('detections', ...)` 读取 `JSON.parse(event.data)`。新连接先收到最新结果。慢客户端会跳过积压结果并追上最新帧，断线重连也从最新结果继续。相机停止时会收到 `running: false`，运行中当前帧未检出时 `tags` 为空。空闲期间每秒发送一次 SSE 心跳注释。
+
+## 板载机械臂追踪
+
+### 机械臂标定
+
+打开 aptag WebUI 的「机械臂标定」栏目并点击「启动标定服务」。标定工作台沿用 SO-ARM101 的实例、六轴关节、平面标定、yaw 切片和视觉对齐页面。完成后点击「停止标定服务」，释放串口并关闭标定后端和页面。aptag 启动时标定服务处于停止状态，标定与运行总览中的机械臂追踪互斥。
+
+在工作台的「动捕设置」填写完整 SSE 地址（例如 `http://主机:8080/api/v1/stream`）、机械臂刚体名称，以及需要动捕跟踪时的目标刚体名称。名称对应每条 SSE 消息的 `poses` 下的键。机械臂位姿沿用毫米位置和 XYZW 四元数。视觉标定读取板卡本机的 `/api/detections/stream`。
+
+标定实例、采样和动捕设置保存在板卡 `/var/lib/aptag-arm-calibration`。标定流程可通过工作台导出，供运行总览中的机械臂追踪导入。可在 `/etc/default/aptag-arm-calibration` 覆盖板载串口 `APTAG_ARM_SERIAL`、本机检测地址 `APTAG_CALIBRATION_TAG_URL` 和原标定使用的光学坐标系标识 `APTAG_CALIBRATION_OPTICAL_FRAME`。
+
+重新保存关节端点后，采样、平面、yaw 和视觉标定继续使用原始 tick。工作台按新端点显示归一化范围和查表结果。缩窄归一化区间时，旧标定范围的显示值可能超出 0–1。既有自动任务沿用采样时保存的 tick 行程。夹爪卡片的「自动捕获」将 ID 6 移到当前标定的左端（归一化 0）。
+
+### 运行总览中的追踪
+
+在「运行总览 → 机械臂追踪 → 工作流与追踪参数」上传真机 SO-ARM101 工作流 JSON。服务生成与 `config.json` 同目录的 `arm-runtime.json`，将追踪参数写入 `config.json`，重启时加载两者。可重新导入或手动清除反向表。若板卡的系统 Python 缺少工作流导入依赖，运行 `sudo apt-get install python3-numpy python3-scipy`。31.147 上的标定和查表数据见 [标定归档](../calibration/README.md)。
+
+追踪线程使用 `control_cpu`。相机视觉结果直接送入最新帧邮箱。追踪代码默认使用 `/dev/ttyS7`，31.147 板卡的追踪和标定服务均配置为 `/dev/ttyS6`。开始追踪前核对六轴 STS3215 型号、模式、电子限位和偏置。导入带关节原点的工作流后，追踪启用期间一旦有可查表的目标就开始跟随，连续一个最大帧龄没有新鲜、可达的目标就将 ID 1–5 收回到标定原点。回原点沿用追踪速度和加速度。ID 6 由夹爪按钮控制。旧版反向表缺少关节原点时，等待目标期间保持最后指令，重新导入可启用自动收回。服务启动时追踪关闭，点击「停止发送」保持最后收到的指令和扭矩状态。
+
+串口核对完成后，「自动捕获」以程序允许的最高速度（2400 ticks/s）和加速度（254）将 ID 6 移到工作流的夹爪左端。「松开」以标定滑块的速度（300 ticks/s）和加速度（10）将 ID 6 移到工作流的夹爪右端。旧版反向表缺少右端时，使用工作流的夹爪固定位置。两项操作都使用单舵机写入和寄存器回读，无需等待视觉帧。夹爪扭矩关闭时，先写入当前位置并启用扭矩，再发送目标。重新标定端点后可重新导入工作流。接口分别为 `POST /api/arm/grasp` 和 `POST /api/arm/release`。
+
+含水平模型的工作流将伸出、追踪和回程拆成离散位置目标。板卡按追踪速度设置决定位置增量和发送间隔，每步从上一条指令计算腕部目标，按各轴步长分配速度和加速度。启动时读取一次关节位置作为起点，此后按时间推进，关节到位状态不参与推进。腕部旋转保持水平标定时的固定位置。页面显示俯仰指令和原点目标发送状态。静态动捕采样仅在导入时用于生成模型。
+
+`GET /api/arm` 返回实时查表判定和串口状态，`GET /api/arm/slice/{index}` 返回第 0–48 个高度切片。通过 `POST /api/arm/import` 提交工作流 JSON，通过 `POST /api/arm/clear` 提交当前 `workspace.key`（字段为 `workflow_key`）清除反向表。使用 `POST /api/arm/config` 保存追踪参数，使用 `POST /api/arm/start` 和 `POST /api/arm/stop` 控制追踪开关。
 
 ## 工程结构
 
-`src/capture.cpp` 采集；`src/vision.cpp` 搜索与位姿；`src/engine.cpp` 流水线；`src/ipc.cpp` 共享内存/采样；`src/web.cpp` HTTP/统计；`web/` 页面；`tests/` 原生回归；`deploy/` 服务；`scripts/` 独立构建、安装、锁频与回退。
+| 路径 | 用途 |
+| --- | --- |
+| `src/capture.cpp`、`src/vision.cpp`、`src/engine.cpp` | 相机采集、搜索、位姿和检测流水线 |
+| `src/ipc.cpp`、`src/web.cpp`、`web/` | 共享内存、采样统计、HTTP、SSE 和 Web UI |
+| `src/arm_control.cpp`、`src/arm_lookup.cpp`、`arm/` | 机械臂控制、反向查表和标定工作台 |
+| `tests/`、`arm/calibration/tests/` | C++ 与 Python 回归测试 |
+| `deploy/`、`scripts/` | systemd 服务、板端构建、安装、锁频和回退 |

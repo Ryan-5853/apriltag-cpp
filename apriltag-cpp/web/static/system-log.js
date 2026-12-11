@@ -54,7 +54,8 @@ const systemLog = (() => {
     for (const record of latest.values()) append({...record, initial:true});
     start.disabled = true;
     stop.disabled = false;
-    status.textContent = '正在此浏览器记录系统状态';
+    workspace.activity('日志记录中', true);
+    workspace.show(status.id, '正在记录系统状态。请保持页面打开。', 'pending');
     window.addEventListener('beforeunload', confirmLeave);
   };
 
@@ -68,7 +69,8 @@ const systemLog = (() => {
     download.href = URL.createObjectURL(file);
     download.download = name;
     download.hidden = false;
-    status.textContent = `已生成 ${session.count.toLocaleString()} 条记录，已请求浏览器下载`;
+    workspace.activity('日志记录中', false);
+    workspace.show(status.id, `已生成 ${session.count.toLocaleString()} 条记录，已请求浏览器下载。`, 'ok');
     session = null;
     start.disabled = false;
     stop.disabled = true;

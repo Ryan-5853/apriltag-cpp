@@ -35,9 +35,10 @@ struct Config {
     int camera=0,width=640,height=480,fps=400,threads=3,jpeg=80,preview_fps=15,full_interval=10;
     int detection_workers=2;double detection_timeout_ms=30;
     double preview_overlay_timeout_ms=100;
-    bool calibrated=false,roi=true,bind=true,realtime=false,background=false;
+    double roi_margin_scale=1;
+    bool calibrated=false,roi=true,bind=true,realtime=false,background=false,highlight=false;
     double tag_mm=50,fx=640,fy=640,cx=320,cy=240,decimate=3;
-    std::string exposure_mode="manual",exposure_dynamic="off";double exposure_ms=1;
+    std::string exposure_mode="manual",exposure_dynamic="off";double exposure_us=1000,highlight_compensation=35;
     std::array<double,5> distortion{};
     int capture_cpu=2,detect_cpu=3,publish_cpu=7,preview_cpu=1,discovery_cpu=1,control_cpu=7;
     std::vector<int> workers{4,5,6},web_cpus{0,1};
@@ -61,7 +62,8 @@ struct FrameMeta {
     double capture_ms=0,wait_ms=0,decode_ms=0,wall=0;
     double driver_interval_ms=std::numeric_limits<double>::quiet_NaN(),arrival_interval_ms=std::numeric_limits<double>::quiet_NaN();
 };
-struct Frame {cv::Mat gray;FrameMeta meta;};
+struct Frame {cv::Mat gray,processed;FrameMeta meta;};
+void compensateHighlights(const cv::Mat& source,cv::Mat& destination,double strength);
 struct Tag {
     int id=0,hamming=0;double margin=0,error=0;
     std::array<cv::Point2d,4> corners{};

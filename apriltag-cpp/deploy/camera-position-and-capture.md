@@ -35,7 +35,7 @@ R_board_camera = S * transpose(R_camera_tag)
 | 字段 | 取值 |
 | --- | --- |
 | `exposure_mode` | `keep` / `auto` / `manual` |
-| `exposure_ms` | 手动模式曝光时间，0.1 ms 为设备量化单位，以相机实际范围为准 |
+| `exposure_us` | 手动模式曝光时间，单位为微秒，允许输入 1 μs 起；V4L2 相机实际控制步进以设备能力为准，常见为 100 μs |
 | `exposure_dynamic_framerate` | `keep` / `on` / `off` |
 
 默认 keep 不干预设备设置。当前板卡最终选择自动曝光、动态帧率 off，以保留不同照明下的适应性并禁止自动主动降帧；没有强制保留手动 5 ms。配置在启动/重连时应用；关闭采集或启动失败会恢复本次打开前的控制值。只在启动时查询控制值，避免对每帧额外发 USB 控制请求。自动模式下 inactive 的曝光 getter 可能只是预置值，不能当作传感器真实曝光时间。控制语义见 [V4L2 Camera Control Reference](https://docs.kernel.org/userspace-api/media/v4l/ext-ctrls-camera.html)。

@@ -102,7 +102,7 @@ py -m venv .venv
 .\.venv\Scripts\python.exe calibrate.py --camera 0 --cols 9 --rows 6 --square 0.025 --width 1280 --height 720
 ```
 
-空格采样：改变棋盘角度、远近和画面位置，覆盖中心与边缘，至少 15 张；S 标定并保存 `calibration.json`，Esc 退出。检查输出 RMS 并在需要时重新采样；将结果导入界面。分辨率变化仅做比例缩放，若摄像头同时改变裁剪、视场或对焦，应重新标定。
+按空格取样，改变棋盘角度、远近和画面位置，覆盖中心与边缘，至少拍 15 张。按 S 标定并在仓库根目录保存 `calibration.json`，按 Esc 退出。检查输出 RMS 后将结果导入界面。如果摄像头的裁剪、视场或对焦发生变化，应重新标定。有效的标定结果可按设备或会话归档到 [calibration/](../calibration/README.md)。
 
 ## 接口与验证
 

@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SO-ARM101 · 关节标定</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="app.js"></script>
+  <script defer src="workflows.js"></script>
+  <script defer src="spatial.js"></script>
+  <script defer src="plane-control.js"></script>
+  <script defer src="yaw.js"></script>
+  <script defer src="vision.js"></script>
+  <script defer src="mocap-settings.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <div class="brand"><span class="mark" aria-hidden="true"></span>SO-ARM101</div>
+      <div id="connection" class="connection" role="status">未连接</div>
+    </div>
+  </header>
+  <main class="shell">
+    <section class="intro">
+      <h1>机械臂标定</h1>
+      <p>依次保存六轴行程、采集动捕原点和水平参考、完成二维标定和 yaw 切片，最后对齐视觉参考系。</p>
+    </section>
+    <section class="workflow-panel" aria-labelledby="workflow-title">
+      <h2 id="workflow-title">机械臂实例</h2>
+      <div class="workflow-actions">
+        <label>实例<select id="workflow-instance" disabled><option>正在读取实例…</option></select></label>
+        <button id="workflow-switch" type="button" disabled>切换实例</button>
+        <button id="workflow-export" type="button" disabled>导出当前工作流</button>
+        <button id="workflow-import" type="button" disabled>导入工作流</button>
+        <input id="workflow-file" type="file" accept=".json,application/json" hidden>
+      </div>
+      <form id="workflow-create" class="workflow-actions">
+        <label>新实例名称<input id="workflow-name" type="text" required maxlength="60" disabled></label>
+        <button type="submit" disabled>新建空白实例</button>
+      </form>
+      <p id="workflow-status" role="status"></p>
+    </section>
+    <section class="serial-panel" aria-label="串口配置">
+      <label class="port-field">串口设备<select id="port"><option value="">正在查找串口…</option></select></label>
+      <label>波特率<select id="baud"><option value="1000000">1000000</option></select></label>
+      <button id="refresh" type="button">刷新串口</button>
+      <button id="connect" class="primary" type="button" disabled>连接设备</button>
+    </section>
+    <p id="notice" role="alert" hidden></p>
+    <section id="mocap-settings" class="workflow-panel" aria-labelledby="mocap-title" hidden>
+      <h2 id="mocap-title">动捕设置</h2>
+      <form id="mocap-form" class="workflow-actions">
+        <label>SSE 地址<input name="url" type="url" maxlength="2048" placeholder="http://主机:8080/api/v1/stream"></label>
+        <label>机械臂刚体名称<input name="arm" type="text" maxlength="128" autocomplete="off"></label>
+        <label>追踪目标刚体名称<input name="target" type="text" maxlength="128" autocomplete="off"></label>
+        <button type="submit">保存动捕设置</button>
+      </form>
+      <p id="mocap-status" role="status"></p>
+    </section>
+    <section class="joints-section" aria-labelledby="joints-title">
+      <div class="section-bar">
+        <h2 id="joints-title">六轴关节</h2>
+        <div class="summary"><span id="online">0 / 6 可读</span><span id="calibrated">0 / 6 已保存</span></div>
+      </div>
+      <div id="joints" class="joints"></div>
+    </section>
+    <section class="spatial" aria-labelledby="spatial-title">
+      <div class="section-bar">
+        <h2 id="spatial-title">静态平面标定</h2>
+        <span id="tracking">动捕 · 正在连接</span>
+      </div>
+      <div class="spatial-grid">
+        <div class="spatial-form">
+          <div class="actions spatial-actions">
+            <button id="capture-origin" type="button" disabled>采集当前位置为原点</button>
+            <button id="capture-level" type="button" disabled>采集水平参考</button>
+            <button id="return-origin" type="button" disabled>强制回原点</button>
+            <button id="space-stop" class="danger" type="button" disabled>停止运动</button>
+            <button id="clear-spatial" class="danger" type="button" disabled>清除静态标定</button>
+          </div>
+          <p id="origin-info">等待采集原点</p>
+          <p>首次采集前摆好底座 yaw、腕旋转和夹爪。更换动捕球后，点击重新采集动捕原点即可记录当前动捕位姿，再采集水平参考。强制回原点可帮助减小姿态偏差。已保存的采样和映射会保留。</p>
+          <p>保持腕旋转位置，将末端摆平后采集水平参考。若原点就是水平姿态，可在同一位置采集。<span id="level-info"></span></p>
+          <form id="limits-form">
+            <fieldset id="sampling-fields" disabled>
+              <table>
+                <thead><tr><th scope="col">关节</th><th scope="col">下限（0–1）</th><th scope="col">上限（0–1）</th><th scope="col">采样点数</th></tr></thead>
+                <tbody id="space-limits"></tbody>
+              </table>
+              <div class="sampling-options">
+                <label>腕部归一化半幅<input id="wrist-half-span" type="number" min="0" max="0.5" step="any" value="0.02" required></label>
+                <label>水平换点容差（°）<input id="horizontal-tolerance" type="number" min="0.01" max="10" step="any" value="10" required></label>
+              </div>
+              <p>ID 4 点数按水平位每侧填写。每组另采 1 个水平点。肩肘换点时同步补偿腕俯仰，到位后继续找平。</p>
+              <div class="actions spatial-actions">
+                <button id="save-limits" type="submit">保存采样参数</button>
+                <button id="collect-poses" class="primary" type="button" disabled>开始静态采样</button>
+              </div>
+            </fieldset>
+          </form>
+          <p id="space-progress" role="status"></p>
+          <p id="space-error" role="alert" hidden></p>
+        </div>
+        <div class="spatial-view">
+          <div class="section-bar">
+            <span class="plot-title">相对原点的末端位置</span>
+            <label>投影平面 <select id="plane"><option>XY</option><option selected>XZ</option><option>YZ</option></select></label>
+          </div>
+          <canvas id="workspace-plot" width="640" height="355" aria-label="原点、采样点、当前位置及查表结果的正投影"></canvas>
+          <div class="plot-legend"><span>● 样本</span><span>● 当前</span><span>● 查表结果</span></div>
+          <p id="live-pose">等待动捕位姿</p>
+          <form id="lookup-form">
+            <div class="lookup-ticks">
+              <label>ID 2 (ticks)<input type="number" min="0" max="4095" required></label>
+              <label>ID 3 (ticks)<input type="number" min="0" max="4095" required></label>
+              <label>ID 4 (ticks)<input type="number" min="0" max="4095" required></label>
+            </div>
+            <div class="actions spatial-actions">
+              <button id="lookup-pose" type="submit" disabled>查询位姿</button>
+              <button id="use-readback" type="button" disabled>填入当前回读</button>
+            </div>
+          </form>
+          <p id="lookup-result" role="status"></p>
+        </div>
+      </div>
+    </section>
+    <section class="spatial plane-control" aria-labelledby="plane-control-title">
+      <div class="section-bar">
+        <h2 id="plane-control-title">MLS 平面拖动控制</h2>
+        <span id="plane-control-state" class="plane-control-state" role="status">正在读取模型</span>
+      </div>
+      <div class="plane-control-grid">
+        <div>
+          <canvas id="plane-control-plot" width="900" height="630" tabindex="0"
+            aria-label="U、V 平面可查询区域，启用后可拖动或用方向键移动目标点"></canvas>
+          <div class="plane-legend">
+            <span><i class="plane-swatch"></i>可查询范围</span>
+            <span><i class="plane-patch-swatch"></i>需求矩形</span>
+            <span><i class="plane-sample-dot"></i>新增实测</span>
+            <span>◎ 正在尝试</span>
+            <span>× 尝试失败</span>
+            <span>▧ 已确认不可达</span>
+            <span>◇ 暂缓（未试）</span>
+            <span>○ 待确认</span>
+            <span><i class="plane-current-dot"></i>动捕实测</span>
+            <span><i class="plane-target-dot"></i>目标点</span>
+          </div>
+        </div>
+        <div class="plane-control-form">
+          <label for="plane-control-speed">关节速度上限（ticks/s）</label>
+          <input id="plane-control-speed" type="number" min="100" max="2400" step="1" value="1500" required>
+          <div class="actions plane-control-actions">
+            <button id="plane-control-start" type="button" class="primary" disabled>启用拖动控制</button>
+            <button id="plane-control-stop" type="button" class="danger" disabled>停止并保持</button>
+          </div>
+          <p>启用后在着色区域内拖动。松手后保持最后目标。</p>
+          <form id="plane-control-calibration">
+            <fieldset id="plane-control-fields" disabled>
+              <legend>二维自动标定</legend>
+              <div class="sampling-options">
+                <label>U 下限（mm）<input type="number" step="any" value="-200" required></label>
+                <label>U 上限（mm）<input type="number" step="any" value="0" required></label>
+                <label>V 下限（mm）<input type="number" step="any" value="0" required></label>
+                <label>V 上限（mm）<input type="number" step="any" value="150" required></label>
+              </div>
+              <label><input id="plane-control-optimize" type="checkbox"> 扩环后重测高误差点</label>
+              <p>程序会补完初采，优先验证内部空洞，再向需求矩形边缘扩展。蓝区由相邻实测点支撑。</p>
+              <div class="actions">
+                <button class="primary" type="submit">开始或继续二维标定</button>
+                <button id="plane-control-sparse" type="submit" disabled>补充空洞与稀疏点</button>
+                <button id="plane-control-retry" type="submit" hidden>复测已跳过点</button>
+              </div>
+            </fieldset>
+          </form>
+          <details id="plane-control-thresholds">
+            <summary>采样门限</summary>
+            <form id="plane-control-threshold-form">
+              <fieldset id="plane-control-threshold-fields" disabled>
+                <p>应用于二维标定和空洞、稀疏补采。保存门限可以独立于采样操作。</p>
+                <div id="plane-control-threshold-groups"></div>
+                <div class="actions"><button type="submit">保存门限</button></div>
+                <p id="plane-control-threshold-status" role="status"></p>
+              </fieldset>
+            </form>
+          </details>
+          <p id="plane-control-patch" role="status"></p>
+          <dl class="plane-readings">
+            <dt>目标 U、V</dt><dd id="plane-control-target">—</dd>
+            <dt>实测 U、V</dt><dd id="plane-control-current">—</dd>
+            <dt>已下发肩、肘、腕</dt><dd id="plane-control-command">—</dd>
+          </dl>
+          <p id="plane-control-feedback" role="status" hidden></p>
+          <p id="plane-control-error" role="alert" hidden></p>
+        </div>
+      </div>
+    </section>
+    <section class="spatial" aria-labelledby="yaw-title">
+      <div class="section-bar">
+        <h2 id="yaw-title">Yaw 切片标定与三维追踪</h2>
+        <span id="yaw-state" role="status">正在读取 yaw 模型</span>
+      </div>
+      <div class="spatial-grid">
+        <div class="spatial-form">
+          <form id="yaw-sampling" novalidate>
+            <fieldset id="yaw-sampling-fields" disabled>
+              <div class="sampling-options">
+                <label>Yaw 归一化下限<input id="yaw-low" type="number" min="0" max="1" step="any" required></label>
+                <label>Yaw 归一化上限<input id="yaw-high" type="number" min="0" max="1" step="any" required></label>
+                <label>Yaw 切片数<input id="yaw-count" type="number" min="2" step="1" required></label>
+                <label>每片采样点数<input id="yaw-points" type="number" min="3" step="1" value="5" required></label>
+              </div>
+              <p>各片复测同一组已标定的平面点，每点等待动捕稳定后记录。</p>
+              <div class="actions spatial-actions">
+                <button type="submit" class="primary">开始或继续 yaw 采样</button>
+                <button id="yaw-restart" type="submit" hidden>从头采样</button>
+              </div>
+            </fieldset>
+          </form>
+          <p id="yaw-progress" role="status"></p>
+          <p id="yaw-error" role="alert" hidden></p>
+          <div id="yaw-slices" class="yaw-slices" hidden>
+            <table>
+              <thead><tr><th scope="col">Yaw 指令（ticks）</th><th scope="col">回读中位数（ticks）</th><th scope="col">实测 yaw</th><th scope="col">平面 RMS</th><th scope="col">采样点</th></tr></thead>
+              <tbody id="yaw-slice-rows"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="spatial-view">
+          <h3>三维目标</h3>
+          <p>XYZ 以平面标定时记录的动捕点为原点，沿用该标定的坐标轴。</p>
+          <form id="yaw-tracking">
+            <div class="lookup-ticks">
+              <label>X（mm）<input id="yaw-x" type="number" step="any" required></label>
+              <label>Y（mm）<input id="yaw-y" type="number" step="any" required></label>
+              <label>Z（mm）<input id="yaw-z" type="number" step="any" required></label>
+            </div>
+            <div class="sampling-options">
+              <label>速度上限（ticks/s）<input id="yaw-speed" type="number" min="100" max="2400" step="1" value="1500" required></label>
+            </div>
+            <div class="actions spatial-actions">
+              <button id="yaw-query" type="submit" disabled>查询指令</button>
+              <button id="yaw-start" type="button" disabled>启用三维追踪</button>
+              <button id="yaw-send" type="submit" class="primary" disabled>发送目标</button>
+              <button id="yaw-stop" type="button" class="danger" disabled>停止并保持</button>
+            </div>
+          </form>
+          <p id="yaw-result" role="status"></p>
+          <div class="sampling-options">
+            <label>实时追踪加速度（ACC）<input id="yaw-acceleration" type="number" min="1" max="254" step="1" value="200" required></label>
+          </div>
+          <div class="actions spatial-actions">
+            <button id="yaw-follow" type="button" class="primary" disabled>开始动捕实时追踪</button>
+          </div>
+          <p id="yaw-follow-status" role="status">追踪目标刚体沿动捕 Y+ 偏移 200 mm 的目标点</p>
+        </div>
+      </div>
+    </section>
+    <section class="spatial" aria-labelledby="vision-title">
+      <div class="section-bar">
+        <h2 id="vision-title">视觉参考系对齐</h2>
+        <span id="vision-state" role="status">正在读取视觉标定</span>
+      </div>
+      <div class="spatial-grid">
+        <div class="spatial-form">
+          <form id="vision-calibration">
+            <fieldset id="vision-fields" disabled>
+              <div class="sampling-options">
+                <label>Tag ID<input id="vision-tag" type="number" min="0" step="1" value="0" required></label>
+                <label>配对点数<input id="vision-count" type="number" min="5" max="48" step="1" value="24" required></label>
+                <label>优先采样半径（mm）<input id="vision-radius" type="number" min="10" max="60" step="any" value="30" required></label>
+                <label>位姿真值
+                  <select id="vision-pose-source">
+                    <option value="saved">已存标定位姿（动捕可离线）</option>
+                    <option id="vision-mocap-source" value="mocap" disabled>实时动捕位姿</option>
+                  </select>
+                </label>
+                <label id="vision-tolerance-field">历史回读容差（ID 1–4，ticks）<input id="vision-tolerance" type="number" min="12" max="80" step="1" value="48" required></label>
+              </div>
+              <p>把 tag 固定在末端刚体上。采到至少 24 个不同位置时会比较二次深度修正。</p>
+              <p id="vision-source-hint" hidden></p>
+              <label class="vision-offset-toggle"><input id="vision-auto" type="checkbox" checked> 根据采样姿态估计安装偏移</label>
+              <div id="vision-offset" class="lookup-ticks" hidden>
+                <label>刚体局部 X（mm）<input type="number" value="0" step="any" required></label>
+                <label>刚体局部 Y（mm）<input type="number" value="0" step="any" required></label>
+                <label>刚体局部 Z（mm）<input type="number" value="0" step="any" required></label>
+              </div>
+              <div class="actions spatial-actions">
+                <button id="vision-collect" type="submit" class="primary">开始或继续视觉标定</button>
+                <button id="vision-restart" type="submit" hidden>重新标定</button>
+              </div>
+            </fieldset>
+          </form>
+          <p id="vision-progress" role="status"></p>
+          <p id="vision-validation"></p>
+          <p id="vision-error" role="alert" hidden></p>
+        </div>
+        <div class="spatial-view">
+          <h3>视觉坐标查表</h3>
+          <form id="vision-control">
+            <div class="lookup-ticks">
+              <label>视觉 X（mm）<input id="vision-x" type="number" step="any" required></label>
+              <label>视觉 Y（mm）<input id="vision-y" type="number" step="any" required></label>
+              <label>视觉 Z（mm）<input id="vision-z" type="number" step="any" required></label>
+            </div>
+            <div class="actions spatial-actions">
+              <button id="vision-query" type="submit" disabled>查询指令</button>
+              <button id="vision-send" type="submit" disabled>发送目标</button>
+            </div>
+          </form>
+          <p id="vision-model" role="status"></p>
+          <p id="vision-result" role="status"></p>
+        </div>
+      </div>
+      <div class="plane-control-grid vision-tracking" aria-labelledby="vision-tracking-title">
+        <div>
+          <h3 id="vision-tracking-title">视觉水平切片追踪</h3>
+          <canvas id="vision-plot" width="840" height="500" tabindex="0"
+            aria-label="视觉水平切片，启用追踪后可在蓝区拖动或用方向键移动目标"></canvas>
+          <div class="plane-legend">
+            <span><i class="vision-domain-swatch"></i>逆映射有效区</span>
+            <span><i class="plane-current-dot"></i>末端位置估计</span>
+            <span><i class="plane-tag-dot"></i>实测 Tag 中心</span>
+            <span><i class="plane-target-dot"></i>末端目标</span>
+          </div>
+        </div>
+        <div class="vision-tracking-controls">
+          <label for="vision-height">切片高度（mm） <output id="vision-height-value" for="vision-height">—</output></label>
+          <input id="vision-height" type="range" disabled>
+          <p id="vision-slice-state" role="status">等待视觉对齐标定</p>
+          <div class="actions">
+            <button id="vision-start" type="button" class="primary" disabled>启用开环追踪</button>
+            <button id="vision-stop" type="button" class="danger" disabled>停止并保持</button>
+          </div>
+          <dl class="plane-readings">
+            <dt>末端目标 U / V / 高度</dt><dd id="vision-drag-target">—</dd>
+            <dt>末端估计 U / V / 高度</dt><dd id="vision-actual">—</dd>
+            <dt>实测 Tag U / V / 高度</dt><dd id="vision-tag-position">—</dd>
+            <dt>距已下发目标</dt><dd id="vision-tracking-error">—</dd>
+          </dl>
+          <p id="vision-live-state" role="status"></p>
+          <p id="vision-drag-error" role="alert" hidden></p>
+          <h3>飞机 Tag 实时追踪</h3>
+          <form id="vision-aircraft">
+            <div class="lookup-ticks">
+              <label>飞机 Tag ID<input id="vision-aircraft-tag" type="number" min="0" step="1" value="0" required></label>
+              <label>速度参数<input id="vision-aircraft-speed" type="number" min="100" max="2400" step="1" value="300" required></label>
+              <label>加速度（ACC）<input id="vision-aircraft-acceleration" type="number" min="1" max="254" step="1" value="50" required></label>
+            </div>
+            <div class="actions">
+              <button id="vision-follow" type="submit" class="primary" disabled>开始飞机实时追踪</button>
+              <button id="vision-aircraft-stop" type="button" class="danger" disabled>停止发送</button>
+            </div>
+          </form>
+          <dl>
+            <dt>旋转中心 · 相机 XYZ</dt><dd id="vision-aircraft-center">—</dd>
+            <dt>直线偏移</dt><dd id="vision-aircraft-offset">—</dd>
+            <dt>飞机 Tag · 相机 XYZ</dt><dd id="vision-aircraft-position">—</dd>
+            <dt>目标 · 相机 XYZ</dt><dd id="vision-aircraft-target">—</dd>
+          </dl>
+          <p id="vision-aircraft-state" role="status">取下机械臂 Tag，保留飞机 Tag。</p>
+        </div>
+      </div>
+    </section>
+    <footer><span>断开串口后，舵机保留最后的目标位置与扭矩状态。</span><code id="file">calibration.json</code></footer>
+  </main>
+  <template id="joint-template">
+    <article class="joint">
+      <div class="joint-heading">
+        <div><h3></h3><div class="joint-id"></div></div>
+        <span class="joint-status"></span>
+      </div>
+      <div class="reading"><strong class="degrees">—</strong><span class="ticks">— ticks</span></div>
+      <div class="cal-range"></div>
+      <div class="cal-range joint-load"></div>
+      <div class="feedback" hidden><progress max="1"></progress><span></span></div>
+      <div class="target">
+        <label>目标<span class="target-value">—</span><input type="range" min="0" max="1" step="0.01" disabled></label>
+        <div class="range-ends"><span>左端 0</span><span>右端 1</span></div>
+      </div>
+      <div class="actions">
+        <button data-action="begin" type="button">开始标定</button>
+        <button data-action="hold" type="button">停止并保持</button>
+        <button data-action="grasp" class="primary" type="button" hidden>自动捕获</button>
+      </div>
+      <div class="calibration" hidden>
+        <p class="calibration-help">托住机械臂，缓慢手动移动本轴，依次采集端点。标定完成后该轴保持释放，提交滑块目标时恢复扭矩。</p>
+        <label class="simulator" hidden>模拟手动位置（ticks）
+          <input data-sim type="number" min="0" max="4095" step="1" disabled>
+          <button data-action="simulate-position" type="button">设置</button>
+        </label>
+        <div class="actions endpoints">
+          <button data-action="capture" data-end="left" type="button">采集左端</button>
+          <button data-action="capture" data-end="right" type="button">采集右端</button>
+        </div>
+        <div class="actions">
+          <button data-action="cancel" type="button">取消</button>
+          <button data-action="save" class="primary" type="button">保存限位</button>
+        </div>
+      </div>
+      <p class="joint-error" hidden></p>
+    </article>
+  </template>
+</body>
+</html>

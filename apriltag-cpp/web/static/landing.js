@@ -63,36 +63,64 @@ const landingGroups = [
 ];
 function fillLanding(config) {
   if (!config) return;
-  const root=document.getElementById('landingSettings'); root.replaceChildren();
+  const root = document.getElementById('landingSettings');
+  const openGroups = new Set([...root.querySelectorAll('details[open]')].map(group => group.dataset.group));
+  root.replaceChildren();
   for (const [title, fields] of landingGroups) {
-    const fieldset=document.createElement('fieldset'),legend=document.createElement('legend');legend.textContent=title;fieldset.append(legend);
+    const group = document.createElement('details');
+    group.dataset.group = title;
+    group.className = 'config-group';
+    group.open = openGroups.has(title);
+    const summary = document.createElement('summary');
+    summary.textContent = title;
+    const grid = document.createElement('div');
+    grid.className = 'fields';
+    group.append(summary, grid);
     for(const [key,label] of Object.entries(fields)) {
+      if (!(key in config)) continue;
       const value=config[key],wrapper=document.createElement('label'),input=document.createElement(key==='yaw_reference'?'select':'input');
       input.dataset.landingKey=key;input.dataset.kind=Array.isArray(value)?'vector':typeof value;
-      input.setAttribute('form','settings');
       if(key==='yaw_reference'){
         for(const [id,text] of [['visual_hold','视觉：保持首次捕获时航向（无磁力计）'],['visual_fixed','视觉：固定画面航向给定'],['px4_fixed','PX4：固定局部航向给定']]){const option=document.createElement('option');option.value=id;option.textContent=text;input.append(option);}input.value=value;wrapper.append(document.createTextNode(label),input);
       }
       else if(typeof value==='boolean') { input.type='checkbox';input.checked=value;wrapper.className='check';wrapper.append(input,document.createTextNode(label)); }
       else {input.type=typeof value==='number'?'number':'text';input.step='any';input.required=true;input.value=Array.isArray(value)?value.join(', '):value;wrapper.append(document.createTextNode(label),input);}
       if(key==='post_capture_yaw_target_deg'){input.min='-180';input.max='180';}
-      fieldset.append(wrapper);
+      grid.append(wrapper);
     }
-    root.append(fieldset);
+    if (grid.childElementCount) root.append(group);
   }
 }
 function readLanding() {
   const out={};
-  for(const input of document.querySelectorAll('[data-landing-key]')) {
+  for(const input of document.querySelectorAll('#controlSettings [data-landing-key]')) {
     const kind=input.dataset.kind;
-    const value=kind==='boolean'?input.checked:kind==='vector'?input.value.split(',').map(v=>v.trim()===''?NaN:Number(v)):kind==='number'?Number(input.value):input.value;
-    if(kind==='vector'&&(value.length!==3||!value.every(Number.isFinite)))throw Error('参数需要 3 个有限数值：'+input.dataset.landingKey);
+    const value=kind==='boolean'?input.checked:kind==='vector'?readVector(input, 3, input.dataset.landingKey):kind==='number'?Number(input.value):input.value;
     if(kind==='number'&&!Number.isFinite(value))throw Error('参数必须是有限数值：'+input.dataset.landingKey);
     out[input.dataset.landingKey]=value;
   }
   return out;
 }
+const controlStart = document.getElementById('controlStart');
+const controlStop = document.getElementById('controlStop');
+let controlState = null, controlPending = false, controlRevision = 0, controlCameraOnline = false;
+
+function updateControlButtons() {
+  controlStart.disabled = controlPending || !controlCameraOnline || !controlState || controlState.enabled;
+  // If state is unknown, still allow a stop request.
+  controlStop.disabled = controlPending || controlState?.enabled === false;
+}
+
+document.addEventListener('camerastatechange', event => {
+  controlCameraOnline = event.detail === true;
+  updateControlButtons();
+});
+
 function renderLanding(s) {
+  controlState = s;
+  const mode = s.holding ? ['闭环保持', 'warning'] : s.active ? ['闭环输出中', 'ok'] :
+    s.enabled ? ['闭环等待目标', 'pending'] : ['闭环关闭', ''];
+  workspace.show('controlBadge', ...mode);
   const xyz=(v,d=2)=>Array.isArray(v)?v.map(n=>Number(n).toFixed(d)).join(', '):'—';
   const capture={waiting:'等待自动捕获条件',flight_untracked:'等待首次 PX4 上锁心跳',beep_sent:'已发送鸣叫指令，等待切入',
     requested:'已请求 Offboard，等待 PX4 确认',unconfirmed:'PX4 未确认切入 Offboard，本次飞行不再请求',
@@ -100,21 +128,58 @@ function renderLanding(s) {
   const postCapture={unavailable:'捕获后流程需要视觉航向和允许范围内的目标高度',
     stabilizing:`捕获后等待稳定（已连续 ${s.post_capture_stable_s?.toFixed(1)??'0.0'} s）`,
     adjusting:s.post_capture_yaw_enabled?'捕获后正在调整高度和航向':'捕获后正在调整高度',holding:'位姿调整完成，保持给定',cancelled:'捕获后流程已结束'}[s.post_capture_state];
-  document.getElementById('landingState').textContent=[s.message,capture,postCapture,s.post_capture_paused?'等待画面内有效目标':''].filter(Boolean).join(' · ');
+  workspace.show('landingState', [s.message,capture,postCapture,s.post_capture_paused?'等待画面内有效目标':''].filter(Boolean).join(' · ') || mode[0], mode[1]);
   document.getElementById('landingPosition').textContent=`Tag [${xyz(s.tag_pad_mm)}] mm · 重心 [${xyz(s.cg_pad_mm)}] mm · 目标 [${xyz(s.target_pad_mm)}] mm`;
   const output=s.holding?'保持上一组设定值':s.active?'发送中':s.enabled?'等待首个有效目标':'未发送';
   document.getElementById('landingOutput').textContent=`控制给定姿态（PX4 NED / FRD）R/P/Y [${xyz(s.attitude_rpy_deg)}]° · 归一化总推力 ${s.thrust?.toFixed(4)??'—'} · 悬停推力估计 ${s.hover_thrust_estimate?.toFixed(4)??'—'}（${s.hover_thrust_observing?'采样中':'暂停学习'}） · 给定四元数 wxyz [${xyz(s.attitude_quaternion_wxyz,4)}] · ${output}${s.saturated?' · 输出受限':''}`;
   document.getElementById('landingDynamics').textContent=`板端误差 [${xyz(s.error_mm)}] mm · 视觉速度 [${xyz(s.valid?s.velocity_measured_pad_m_s:null,3)}] m/s · 内部速度目标 [${xyz(s.velocity_target_pad_m_s,3)}] m/s · 内部加速度 [${xyz(s.acceleration_target_pad_m_s2,3)}] m/s²`;
   document.getElementById('landingLink').textContent=`串口 ${s.serial_open?'已打开':'关闭'} ${s.serial_device??''} @ ${s.serial_baud??'—'} · PX4 心跳 ${s.px4_heartbeat_valid?'有效':'无效'} · 帧龄 ${s.age_ms?.toFixed(1)??'—'} ms · 质量 ${s.observation_reason??'—'} · 连续帧 ${s.stable_frames??0} · 发送帧 ${s.tx_frames??0} · ${s.serial_error??''}`;
   document.getElementById('landingYaw').textContent=`航向模式 ${s.yaw_reference??'px4_fixed'} · PX4 姿态遥测 ${s.px4_attitude_valid?'有效':'无效'} · 局部 Yaw ${s.px4_yaw_deg?.toFixed(2)??'—'}° · 视觉 Yaw 给定 ${s.visual_yaw_target_deg?.toFixed(2)??'—'}° · 视觉→PX4 偏移 ${s.visual_to_px4_yaw_offset_deg?.toFixed(2)??'—'}°`;
-  document.getElementById('controlStart').disabled=!!s.enabled;
+  updateControlButtons();
 }
 async function pollLanding() {
-  try {const r=await fetch('/api/control',{cache:'no-store',signal:AbortSignal.timeout(2000)});if(!r.ok)throw Error('控制状态不可用');const data=await r.json();if(data.error)throw Error(data.error);systemLog.update('control',data);renderLanding(data);}
-  catch(e) {systemLog.error('control',e.message);document.getElementById('landingState').textContent='控制状态连接断开：'+e.message;document.getElementById('landingPosition').textContent='位置状态已失效';document.getElementById('landingOutput').textContent='输出状态未知';document.getElementById('landingYaw').textContent='PX4 / 视觉航向状态未知';document.getElementById('controlStart').disabled=true;}
-  finally {setTimeout(pollLanding,200);}
+  const revision = controlRevision;
+  try {
+    if (controlPending) return;
+    const response = await fetch('/api/control', {cache:'no-store', signal:AbortSignal.timeout(2000)});
+    if (!response.ok) throw Error('控制状态不可用');
+    const data = await response.json();
+    if (data.error) throw Error(data.error);
+    if (revision !== controlRevision) return;
+    systemLog.update('control', data);
+    renderLanding(data);
+  } catch (error) {
+    if (revision !== controlRevision) return;
+    systemLog.error('control', error.message);
+    controlState = null;
+    workspace.show('controlBadge', '闭环状态未知', 'error');
+    workspace.show('landingState', '闭环状态连接中断，正在重连。', 'error');
+    for (const id of ['landingPosition', 'landingOutput', 'landingDynamics', 'landingLink', 'landingYaw']) workspace.show(id, '—');
+    updateControlButtons();
+  } finally {
+    setTimeout(pollLanding, 200);
+  }
 }
-for(const action of ['start','stop']) document.getElementById('control'+(action==='start'?'Start':'Stop')).onclick=async()=>{
-  try{renderLanding(await post('/api/control/'+action));}catch(e){document.getElementById('landingState').textContent=e.message;}
-};
+for (const [action, button] of [['start', controlStart], ['stop', controlStop]]) {
+  const starting = action === 'start';
+  button.onclick = async () => {
+    controlPending = true;
+    controlRevision++;
+    updateControlButtons();
+    workspace.busy(button, true);
+    workspace.show('controlFeedback', starting ? '正在请求启用设定值流…' : '正在停止设定值流…', 'pending');
+    try {
+      const data = await post('/api/control/' + action);
+      systemLog.update('control', data);
+      renderLanding(data);
+      workspace.show('controlFeedback', starting ? '启用请求已处理，当前状态见上方。' : '设定值流已停止。', 'ok');
+    } catch (error) {
+      workspace.show('controlFeedback', error.message, 'error');
+    } finally {
+      controlPending = false;
+      workspace.busy(button, false);
+      updateControlButtons();
+    }
+  };
+}
 pollLanding();

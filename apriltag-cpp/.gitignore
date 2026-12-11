@@ -1,7 +1,13 @@
-/build*/
+/build/
+/build-*/
+/cmake-build-*/
 /config.json
 /config.json.*
 /config.pre-*.json
 /backups/
 /reports/
+/arm/calibration-venv/
+/.grasp-backup.*/
+/.shared-recovery-backup.*/
+/arm/calibration/mocap-settings.json
 *.tar.gz

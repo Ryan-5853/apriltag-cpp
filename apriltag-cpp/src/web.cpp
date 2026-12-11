@@ -1,11 +1,20 @@
 #include "service.hpp"
 #include <httplib.h>
+#include <algorithm>
+#include <cerrno>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <map>
 #include <sstream>
+#include <string_view>
 #include <type_traits>
+#include <fcntl.h>
+#include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+extern char** environ;
 
 namespace apt {
 static void reply(httplib::Response& r,const json& data,int status=200){r.status=status;r.set_header("Cache-Control","no-store");r.set_content(data.dump(),"application/json; charset=utf-8");}
@@ -15,26 +24,278 @@ static bool permitted(const httplib::Request& req,httplib::Response& res){
         if(origin!="http://"+host&&origin!="https://"+host){reply(res,{{"error","Cross-origin command denied"}},403);return false;}
     }return true;
 }
+
+namespace {
+constexpr int calibration_port = 8765;
+constexpr const char* calibration_unit = "aptag-arm-calibration.service";
+constexpr std::string_view calibration_prefix = "/arm-calibration";
+
+bool calibrationRunning() {
+    httplib::Client client("127.0.0.1", calibration_port);
+    client.set_connection_timeout(0, 200000);
+    client.set_read_timeout(0, 500000);
+    auto result = client.Get("/health");
+    return result && result->status == 200;
+}
+
+bool setCalibrationService(const char* action) {
+    std::string executable = "/usr/bin/systemctl";
+    char* argv[] = {executable.data(), const_cast<char*>(action),
+                    const_cast<char*>(calibration_unit), nullptr};
+    pid_t worker;
+    if (posix_spawn(&worker, executable.c_str(), nullptr, nullptr, argv, environ)) return false;
+    int status;
+    pid_t result;
+    do { result = waitpid(worker, &status, 0); } while (result < 0 && errno == EINTR);
+    return result == worker && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+void proxyCalibration(const httplib::Request& req, httplib::Response& res) {
+    if (!permitted(req, res)) return;
+    if (req.target.compare(0, calibration_prefix.size()+1, "/arm-calibration/") != 0) {
+        reply(res, {{"error", "标定页面地址无效"}}, 404);
+        return;
+    }
+    httplib::Client client("127.0.0.1", calibration_port);
+    client.set_connection_timeout(0, 500000);
+    client.set_read_timeout(45);
+    client.set_write_timeout(10);
+    httplib::Headers headers;
+    if (req.has_header("X-Workflow-Epoch")) {
+        headers.emplace("X-Workflow-Epoch", req.get_header_value("X-Workflow-Epoch"));
+    }
+    const auto target = req.target.substr(calibration_prefix.size());
+    auto result = req.method == "GET"
+        ? client.Get(target.c_str(), headers)
+        : client.Post(target.c_str(), headers, req.body, req.get_header_value("Content-Type").c_str());
+    if (!result) {
+        reply(res, {{"error", "机械臂标定服务未启动或暂不可用"}}, 503);
+        return;
+    }
+    for (const char* name : {"Cache-Control", "Content-Disposition", "Content-Security-Policy",
+                             "X-Content-Type-Options"}) {
+        if (result->has_header(name)) res.set_header(name, result->get_header_value(name));
+    }
+    res.status = result->status;
+    res.body = std::move(result->body);
+    res.set_header("Content-Type", result->get_header_value("Content-Type"));
+}
+}
+
+static json importArmWorkflow(const std::string& runtime,const std::string& web,const std::string& body) {
+    auto state=rpc(runtime,{{"action","arm_status"}});
+    if (state.contains("error")) return state;
+    if (state.at("enabled").get<bool>()) throw std::runtime_error("导入前请先停止机械臂追踪");
+    std::string directory=runtime+"/arm-import-XXXXXX";
+    if (!mkdtemp(directory.data())) throw std::runtime_error("无法创建工作流导入目录");
+    struct Cleanup {
+        std::string directory;
+        ~Cleanup(){std::error_code ignored;std::filesystem::remove_all(directory,ignored);}
+    } cleanup{directory};
+    auto source=directory+"/workflow.json",table=directory+"/runtime.json",log=directory+"/import.log";
+    atomicWrite(source,body);
+    auto script=(std::filesystem::path(web).parent_path()/"arm"/"workflow.py").string();
+    std::vector<std::string> args{"/usr/bin/nice","-n","10","/usr/bin/python3","-I",script,source,table};
+    std::vector<char*> argv;
+    for(auto& arg:args)argv.push_back(arg.data());
+    argv.push_back(nullptr);
+    posix_spawn_file_actions_t actions;
+    if(posix_spawn_file_actions_init(&actions))throw std::runtime_error("无法启动工作流解析器");
+    int rc=posix_spawn_file_actions_addopen(&actions,STDERR_FILENO,log.c_str(),O_CREAT|O_TRUNC|O_WRONLY,0600);
+    pid_t worker=-1;
+    if(!rc)rc=posix_spawn(&worker,argv.front(),&actions,nullptr,argv.data(),environ);
+    posix_spawn_file_actions_destroy(&actions);
+    if(rc)throw std::runtime_error("无法启动工作流解析器");
+    int status=0;
+    pid_t pid;
+    do {pid=waitpid(worker,&status,0);} while(pid<0&&errno==EINTR);
+    if(pid<0||!WIFEXITED(status)||WEXITSTATUS(status)!=0){
+        std::string reason="工作流解析未完成";
+        if(std::filesystem::exists(log)){
+            auto message=readFile(log);
+            if(!message.empty())reason=message.substr(message.size()>1500?message.size()-1500:0);
+        }
+        throw std::runtime_error(reason);
+    }
+    return rpc(runtime,{{"action","arm_install"},{"staged_table",table}});
+}
 static void waitPacket(Shared& s,uint64_t sequence,bool preview){
     uint64_t end=nowNs()+1000000000ULL;timespec until{time_t(end/1000000000ULL),long(end%1000000000ULL)};
     while(!s.shutdown&&(preview?s.preview_seq:s.coordinate_seq)==sequence){int rc=pthread_cond_timedwait(&s.packet_cv,&s.packet_mu,&until);if(rc==EOWNERDEAD)pthread_mutex_consistent(&s.packet_mu);else if(rc)break;}
 }
-static json diagnostics(Shared& shared,int child){
-    json data={{"web_pid",getpid()},{"engine_pid",child},{"threads",json::array()},{"frequency",json::array()}};
-    auto tasks=[&](int pid){auto dir="/proc/"+std::to_string(pid)+"/task";if(!std::filesystem::exists(dir))return;
-        for(const auto& entry:std::filesystem::directory_iterator(dir)){
-            std::string status=readFile(entry.path().string()+"/status"),mask,name;std::istringstream lines(status);std::string line;
-            while(std::getline(lines,line)){if(line.rfind("Name:",0)==0)name=line.substr(6);if(line.rfind("Cpus_allowed_list:",0)==0)mask=line.substr(19);}
-            data["threads"].push_back({{"pid",pid},{"tid",std::stoi(entry.path().filename())},{"name",name},{"cpus",mask}});
-        }};tasks(getpid());tasks(child);
-    for(const auto& entry:std::filesystem::directory_iterator("/sys/devices/system/cpu/cpufreq")){
-        if(!entry.is_directory()||entry.path().filename().string().rfind("policy",0)!=0)continue;
-        json policy={{"policy",entry.path().filename().string()}};for(const char* key:{"scaling_governor","scaling_min_freq","scaling_max_freq","scaling_cur_freq"})try{policy[key]=readFile(entry.path().string()+"/"+key);}catch(...){}data["frequency"].push_back(policy);
-    }
-    data["preview_clients"]=shared.preview_clients.load();data["coordinate_clients"]=shared.coordinate_clients.load();return data;
+
+static auto resultStream(Shared& shared, std::atomic<int>& clients, const char* event) {
+    const std::string event_header = std::string("\nevent: ")+event+"\ndata: ";
+    return [&shared,&clients,event,event_header](const httplib::Request&, httplib::Response& res) {
+        constexpr int client_limit = 4;
+        if (clients.fetch_add(1) >= client_limit) {
+            --clients;
+            reply(res,{{"error",std::string("Stream connection limit is 4: ")+event}},503);
+            return;
+        }
+        res.set_header("Cache-Control","no-cache, no-transform");
+        res.set_header("X-Accel-Buffering","no");
+        // cpp-httplib 0.10.x disables compression for this exact MIME type.
+        res.set_chunked_content_provider("text/event-stream",
+            [&shared,event_header,seq=uint64_t{0},packet=std::string{},message=std::string{}]
+            (size_t, httplib::DataSink& sink) mutable {
+                {
+                    PacketLock lock(shared);
+                    waitPacket(shared,seq,false);
+                    if (!shared.shutdown && shared.coordinate_seq != seq) {
+                        seq = shared.coordinate_seq;
+                        packet.assign(shared.coordinates,shared.coordinate_size);
+                    } else {
+                        packet.clear();
+                    }
+                }
+                if (shared.shutdown) {
+                    sink.done();
+                    return true;
+                }
+                constexpr char heartbeat[] = ": heartbeat\n\n";
+                if (packet.empty()) return sink.write(heartbeat,sizeof(heartbeat)-1);
+                message = "id: ";
+                message += std::to_string(seq);
+                message += event_header;
+                message += packet;
+                message += "\n\n";
+                return sink.write(message.data(),message.size());
+            },[&clients](bool){--clients;});
+    };
 }
+
+class RuntimeDiagnostics {
+    struct ThreadCounters { uint64_t ticks, started; };
+    std::map<std::pair<int,int>,ThreadCounters> previous_threads;
+    std::map<int,uint64_t> previous_idle_ticks;
+    std::mutex mutex;
+    uint64_t sampled_ns = 0;
+    const long ticks_per_second = sysconf(_SC_CLK_TCK);
+    json snapshot;
+
+    static auto entries(const std::filesystem::path& path) {
+        std::error_code error;
+        std::vector<std::filesystem::path> paths;
+        for (std::filesystem::directory_iterator i(path,error), end; !error && i != end; i.increment(error))
+            paths.push_back(i->path());
+        std::sort(paths.begin(),paths.end());
+        return paths;
+    }
+
+    void sampleThreads(json& rows, int web_pid, int engine_pid, double elapsed) {
+        decltype(previous_threads) current;
+        for (int pid : {engine_pid,web_pid}) {
+            for (const auto& task : entries("/proc/"+std::to_string(pid)+"/task")) {
+                std::ifstream stat(task/"stat");
+                std::string line;
+                if (!std::getline(stat,line)) continue;
+                // The comm field may contain spaces or closing parentheses.
+                const auto open = line.find('('), close = line.rfind(')');
+                if (open == std::string::npos || close == std::string::npos || close <= open) continue;
+                const auto name = line.substr(open+1,close-open-1);
+                std::istringstream id(line.substr(0,open)), fields(line.substr(close+1));
+                int tid, core;
+                uint64_t user, system, started;
+                std::string field;
+                if (!(id >> tid)) continue;
+                for (int number=3; number<14; ++number) fields >> field;
+                fields >> user >> system;
+                for (int number=16; number<22; ++number) fields >> field;
+                fields >> started;
+                for (int number=23; number<39; ++number) fields >> field;
+                if (!(fields >> core)) continue;
+
+                std::ifstream status(task/"status");
+                std::string mask;
+                while (std::getline(status,line)) {
+                    if (line.rfind("Cpus_allowed_list:",0) != 0) continue;
+                    std::istringstream value(line.substr(18));
+                    value >> mask;
+                    break;
+                }
+                const auto key = std::make_pair(pid,tid);
+                const auto ticks = user+system;
+                current.emplace(key,ThreadCounters{ticks,started});
+                json usage = nullptr;
+                const auto old = previous_threads.find(key);
+                if (ticks_per_second > 0 && elapsed > 0 && old != previous_threads.end()
+                    && started == old->second.started && ticks >= old->second.ticks)
+                    usage = std::min(100.0,100.0*(ticks-old->second.ticks)/(elapsed*ticks_per_second));
+                rows.push_back({{"pid",pid},{"tid",tid},{"name",name},{"cpus",mask},
+                                {"last_cpu",core},{"cpu_percent",usage}});
+            }
+        }
+        previous_threads = std::move(current);
+    }
+
+    void sampleCores(json& rows, double elapsed) {
+        decltype(previous_idle_ticks) current;
+        std::ifstream stat("/proc/stat");
+        std::string line;
+        std::getline(stat,line);
+        while (std::getline(stat,line) && line.rfind("cpu",0) == 0) {
+            std::istringstream fields(line.substr(3));
+            int core;
+            uint64_t user,nice,system,idle,wait;
+            if (!(fields >> core >> user >> nice >> system >> idle >> wait)) continue;
+            const auto idle_ticks = idle+wait;
+            current.emplace(core,idle_ticks);
+            json usage = nullptr;
+            const auto old = previous_idle_ticks.find(core);
+            // Some kernels undercount busy ticks, so use monotonic elapsed time as core capacity.
+            if (ticks_per_second > 0 && elapsed > 0 && old != previous_idle_ticks.end() && idle_ticks >= old->second)
+                usage = std::max(0.0,100.0*(1.0-(idle_ticks-old->second)/(elapsed*ticks_per_second)));
+            rows.push_back({{"cpu",core},{"cpu_percent",usage}});
+        }
+        previous_idle_ticks = std::move(current);
+    }
+
+public:
+    json read(Shared& shared, int child) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto now = nowNs();
+        if (!sampled_ns || now-sampled_ns >= 1000000000ULL) {
+            const auto elapsed = sampled_ns ? (now-sampled_ns)/1e9 : 0.0;
+            sampled_ns = now;
+            snapshot = {{"web_pid",getpid()},{"engine_pid",child},{"sample_interval_s",elapsed},
+                        {"threads",json::array()},{"cores",json::array()},
+                        {"temperatures",json::array()},{"frequency",json::array()}};
+            sampleThreads(snapshot["threads"],getpid(),child,elapsed);
+            sampleCores(snapshot["cores"],elapsed);
+            for (const auto& zone : entries("/sys/class/thermal")) {
+                const auto id = zone.filename().string();
+                if (id.rfind("thermal_zone",0) != 0) continue;
+                std::ifstream type(zone/"type"), temp(zone/"temp");
+                std::string name;
+                int milli_celsius;
+                if (std::getline(type,name) && temp >> milli_celsius)
+                    snapshot["temperatures"].push_back({{"zone",id},{"name",name},{"celsius",milli_celsius/1000.0}});
+            }
+            for (const auto& path : entries("/sys/devices/system/cpu/cpufreq")) {
+                const auto name = path.filename().string();
+                if (name.rfind("policy",0) != 0) continue;
+                json policy = {{"policy",name}};
+                for (const char* key : {"scaling_governor","scaling_min_freq","scaling_max_freq","scaling_cur_freq"}) {
+                    std::ifstream input(path/key);
+                    if (input) policy[key] = std::string(std::istreambuf_iterator<char>(input),{});
+                }
+                snapshot["frequency"].push_back(std::move(policy));
+            }
+        }
+        auto data = snapshot;
+        data["preview_clients"] = shared.preview_clients.load();
+        data["coordinate_clients"] = shared.coordinate_clients.load();
+        return data;
+    }
+};
 int runWeb(Shared& shared,const std::string& runtime,const std::string& web,const std::string& host,int port,int child){
-    httplib::Server server;server.new_task_queue=[](){return new httplib::ThreadPool(14);};server.set_payload_max_length(65536);server.set_read_timeout(5);server.set_write_timeout(3);server.set_tcp_nodelay(true);
+    RuntimeDiagnostics diagnostics;
+    std::atomic<int> detection_clients{0};
+    constexpr size_t workflow_limit=64*1024*1024;
+    httplib::Server server;server.new_task_queue=[](){return new httplib::ThreadPool(14);};server.set_payload_max_length(workflow_limit);server.set_read_timeout(5);server.set_write_timeout(3);server.set_tcp_nodelay(true);
+    std::mutex arm_import;
+    std::mutex arm_mode;
     server.set_exception_handler([](const httplib::Request&,httplib::Response& res,auto&& error){
         if constexpr(std::is_same_v<std::decay_t<decltype(error)>,std::exception_ptr>){try{if(error)std::rethrow_exception(error);}catch(const std::exception& e){reply(res,{{"error",e.what()}},500);}}
         else reply(res,{{"error",error.what()}},500);
@@ -48,8 +309,54 @@ int runWeb(Shared& shared,const std::string& runtime,const std::string& web,cons
     };
     server.Get("/api/status",[&](const auto&,auto& res){res.set_header("Cache-Control","no-store");res.set_content(statusPacket(shared),"application/json; charset=utf-8");});
     server.Get("/api/coordinates",[&](const auto&,auto& res){res.set_header("Cache-Control","no-store");res.set_content(coordinatesPacket(shared),"application/json; charset=utf-8");});
-    server.Get("/api/runtime",[&](const auto&,auto& res){reply(res,diagnostics(shared,child));});
+    server.Get("/api/runtime",[&](const auto&,auto& res){
+        auto data=diagnostics.read(shared,child);
+        data["detection_clients"]=detection_clients.load();
+        reply(res,data);
+    });
     server.Get("/api/control",[&](const auto&,auto& res){reply(res,rpc(runtime,{{"action","control_status"}}));});
+    server.Get("/api/arm",[&](const auto&,auto& res){reply(res,rpc(runtime,{{"action","arm_status"}}));});
+    server.Get("/api/arm/calibration", [](const auto&, auto& res) {
+        reply(res, {{"running", calibrationRunning()}});
+    });
+    auto calibrationCommand = [&](bool start) {
+        return [&, start](const httplib::Request& req, httplib::Response& res) {
+            if (!permitted(req, res)) return;
+            std::lock_guard<std::mutex> lock(arm_mode);
+            if (start) {
+                const auto state = rpc(runtime, {{"action", "arm_status"}});
+                if (state.contains("error")) { reply(res, state, 503); return; }
+                if (state.at("enabled").get<bool>()) {
+                    reply(res, {{"error", "请先停止 aptag 机械臂追踪"}}, 409);
+                    return;
+                }
+            }
+            if (!setCalibrationService(start ? "start" : "stop")) {
+                reply(res, {{"error", start ? "标定服务启动失败" : "标定服务停止失败"}}, 503);
+                return;
+            }
+            reply(res, {{"running", start}});
+        };
+    };
+    server.Post("/api/arm/calibration/start", calibrationCommand(true));
+    server.Post("/api/arm/calibration/stop", calibrationCommand(false));
+    server.Get("/arm-calibration", [](const auto&, auto& res) { res.set_redirect("/arm-calibration/"); });
+    server.Get(R"(/arm-calibration/.*)", proxyCalibration);
+    server.Post(R"(/arm-calibration/api/.*)", proxyCalibration);
+    server.Get(R"(/api/arm/slice/([0-9]{1,2}))",[&](const httplib::Request& req,httplib::Response& res){
+        auto data=rpc(runtime,{{"action","arm_slice"},{"index",std::stoi(req.matches[1].str())}});
+        reply(res,data,data.contains("error")?400:200);
+    });
+    server.Post("/api/arm/import",[&](const httplib::Request& req,httplib::Response& res){
+        if(!permitted(req,res))return;
+        std::unique_lock<std::mutex> lock(arm_import,std::try_to_lock);
+        if(!lock){reply(res,{{"error","已有机械臂工作流正在导入"}},409);return;}
+        if(req.body.empty()||req.body.size()>workflow_limit){reply(res,{{"error","请选择不超过 64 MiB 的工作流 JSON"}},400);return;}
+        try {
+            const auto data=importArmWorkflow(runtime,web,req.body);
+            reply(res,data,data.contains("error")?400:200);
+        }catch(const std::exception& e){reply(res,{{"error",e.what()}},400);}
+    });
     server.Get("/api/performance",[&](const auto&,auto& res){reply(res,report(false));});
     server.Get("/api/performance/report\\.(json|csv)",[&](const httplib::Request& req,httplib::Response& res){
         auto data=report(true);if(!data.value("stats_ready",false)){reply(res,{{"error","请结束测试后下载报告"}},409);return;}
@@ -62,26 +369,36 @@ int runWeb(Shared& shared,const std::string& runtime,const std::string& web,cons
     });
     auto command=[&](std::string action){return [&,action](const httplib::Request& req,httplib::Response& res){
         if(!permitted(req,res))return;
+        if(req.body.size()>65536){reply(res,{{"error","请求过大"}},413);return;}
         try{json body=req.body.empty()?json::object():json::parse(req.body);if(!body.is_object())throw std::runtime_error("JSON object required");
-            json request={{"action",action}};if(action=="config")request["config"]=body;if(action=="test_start")request["duration_s"]=body.value("duration_s",30.);
+            json request={{"action",action}};if(action=="config"||action=="arm_config")request["config"]=body;if(action=="test_start")request["duration_s"]=body.value("duration_s",30.);
+            std::unique_lock<std::mutex> import_lock(arm_import,std::defer_lock);
+            std::unique_lock<std::mutex> mode_lock(arm_mode,std::defer_lock);
+            if(action=="arm_start"){
+                mode_lock.lock();
+                if(calibrationRunning()){
+                    reply(res,{{"error","请先停止机械臂标定服务"}},409);
+                    return;
+                }
+            }
+            if(action=="arm_clear"){
+                if(!import_lock.try_lock()){reply(res,{{"error","已有机械臂工作流正在导入"}},409);return;}
+                request["workflow_key"]=body.at("workflow_key");
+            }
             auto result=rpc(runtime,request);if(result.contains("error")){reply(res,result,400);return;}
             if(action=="test_stop")result=report(false);reply(res,result);
         }catch(const std::exception& e){reply(res,{{"error",e.what()}},400);}
     };};
     server.Post("/api/config",command("config"));server.Post("/api/camera/start",command("camera_start"));server.Post("/api/camera/stop",command("camera_stop"));
     server.Post("/api/control/start",command("control_start"));server.Post("/api/control/stop",command("control_stop"));
+    server.Post("/api/arm/config",command("arm_config"));
+    server.Post("/api/arm/clear",command("arm_clear"));
+    server.Post("/api/arm/start",command("arm_start"));server.Post("/api/arm/stop",command("arm_stop"));
+    server.Post("/api/arm/grasp",command("arm_grasp"));
+    server.Post("/api/arm/release",command("arm_release"));
     server.Post("/api/performance/start",command("test_start"));server.Post("/api/performance/stop",command("test_stop"));
-    server.Get("/api/coordinates/stream",[&](const auto&,httplib::Response& res){
-        if(shared.coordinate_clients.fetch_add(1)>=4){shared.coordinate_clients--;reply(res,{{"error","Coordinate stream limit is 4"}},503);return;}
-        auto seq=std::make_shared<uint64_t>(0);res.set_header("Cache-Control","no-cache");res.set_header("X-Accel-Buffering","no");
-        // cpp-httplib 0.10.x excludes this exact MIME type from compression.
-        // Appending charset would enable gzip/Brotli buffering of live events.
-        res.set_chunked_content_provider("text/event-stream",[&,seq](size_t,httplib::DataSink& sink){
-            std::string data;{PacketLock lock(shared);waitPacket(shared,*seq,false);if(shared.shutdown){sink.done();return false;}
-                if(shared.coordinate_seq!=*seq){*seq=shared.coordinate_seq;data="id: "+std::to_string(*seq)+"\nevent: coordinates\ndata: "+std::string(shared.coordinates,shared.coordinate_size)+"\n\n";}else data=": heartbeat\n\n";}
-            return sink.write(data.data(),data.size());
-        },[&](bool){shared.coordinate_clients--;});
-    });
+    server.Get("/api/coordinates/stream",resultStream(shared,shared.coordinate_clients,"coordinates"));
+    server.Get("/api/detections/stream",resultStream(shared,detection_clients,"detections"));
     server.Get("/video_feed",[&](const auto&,httplib::Response& res){
         if(shared.preview_clients.fetch_add(1)>=2){shared.preview_clients--;reply(res,{{"error","Preview stream limit is 2"}},503);return;}
         auto seq=std::make_shared<uint64_t>(0);res.set_header("Cache-Control","no-store");

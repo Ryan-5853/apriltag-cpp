@@ -1,5 +1,6 @@
 #include "common.hpp"
 #include "landing.hpp"
+#include "arm_control.hpp"
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -17,6 +18,26 @@
 namespace apt {
 uint64_t nowNs(){timespec t{};clock_gettime(CLOCK_MONOTONIC,&t);return uint64_t(t.tv_sec)*1000000000ULL+t.tv_nsec;}
 double wallSeconds(){timespec t{};clock_gettime(CLOCK_REALTIME,&t);return t.tv_sec+t.tv_nsec/1e9;}
+void compensateHighlights(const cv::Mat& source,cv::Mat& destination,double strength){
+    if(source.empty()||source.type()!=CV_8UC1)throw std::runtime_error("Highlight compensation requires grayscale input");
+    const double amount=std::clamp(strength,0.,100.)/100.;
+    if(amount==0){source.copyTo(destination);return;}
+    cv::Mat illumination_small,illumination,illumination_float,gain,full_gain;
+    cv::Mat ones,source_float;
+    cv::resize(source,illumination_small,cv::Size((source.cols+7)/8,(source.rows+7)/8),0,0,cv::INTER_AREA);
+    const double sigma=std::max(1.,std::min(illumination_small.cols,illumination_small.rows)/12.);
+    cv::GaussianBlur(illumination_small,illumination,cv::Size(),sigma,sigma);
+    illumination.convertTo(illumination_float,CV_32F);
+    illumination_float+=16.f;
+    cv::divide(128.,illumination_float,gain);
+    cv::min(gain,4.,gain);
+    ones=cv::Mat(gain.size(),CV_32FC1,cv::Scalar(1));
+    cv::addWeighted(gain,amount,ones,1.-amount,0.,gain);
+    cv::resize(gain,full_gain,source.size(),0,0,cv::INTER_LINEAR);
+    source.convertTo(source_float,CV_32F);
+    cv::multiply(source_float,full_gain,source_float);
+    source_float.convertTo(destination,CV_8U);
+}
 std::string isoTime(){std::time_t t=std::time(nullptr);std::tm out{};gmtime_r(&t,&out);char b[40];std::strftime(b,sizeof(b),"%Y-%m-%dT%H:%M:%SZ",&out);return b;}
 std::string readFile(const std::string& p){std::ifstream f(p);if(!f)throw std::runtime_error("Cannot read "+p);return {std::istreambuf_iterator<char>(f),{}};}
 void atomicWrite(const std::string& p,const std::string& data){std::ofstream f(p+".tmp",std::ios::binary);f<<data;f.close();if(!f)throw std::runtime_error("Cannot write "+p);std::filesystem::rename(p+".tmp",p);}
@@ -41,13 +62,20 @@ Config::Config(json in){
        {"fx",640.},{"fy",640.},{"cx",320.},{"cy",240.},{"quad_decimate",3.},{"capture_format","YUY2"},
        {"distortion",{0.,0.,0.,0.,0.}},{"bind_cores",true},{"realtime_scheduling",false},
        {"capture_cpu",2},{"detect_cpu",3},{"publish_cpu",7},{"preview_cpu",1},{"control_cpu",7},{"worker_cpus",{4,5,6}},{"web_cpus",{0,1}},
-       {"background_discovery",false},{"discovery_cpu",1},{"discovery_worker_cpus",json::array()},
-       {"exposure_mode","manual"},{"exposure_ms",1.0},{"exposure_dynamic_framerate","off"},
+       {"roi_margin_scale",1.0},{"background_discovery",false},{"discovery_cpu",1},{"discovery_worker_cpus",json::array()},
+       {"exposure_mode","manual"},{"exposure_us",1000.0},{"exposure_ms",1.0},{"exposure_dynamic_framerate","off"},
+       {"highlight_mode",false},{"highlight_compensation",35.0},
        {"detection_workers",2},{"detection_timeout_ms",30.0},{"preview_overlay_timeout_ms",100.0}};
     j["landing"]=landingDefaults();
+    j["arm"]=armDefaults();
     if(!in.is_object())throw std::runtime_error("Configuration must be an object");
     for(auto it=in.begin();it!=in.end();++it)if(!j.contains(it.key()))throw std::runtime_error("Unknown configuration key: "+it.key());
     j.merge_patch(in);
+    // Accept existing millisecond configurations while exposing one canonical
+    // microsecond field to the UI and status API.
+    if(in.contains("exposure_us"))j["exposure_us"]=in.at("exposure_us");
+    else if(in.contains("exposure_ms"))j["exposure_us"]=in.at("exposure_ms").get<double>()*1000.;
+    j.erase("exposure_ms");
     // Migration from the earlier velocity-output prototype: do not carry its
     // estimator acknowledgement into the new attitude/thrust confirmations.
     if(j.at("landing").is_object()){
@@ -60,15 +88,18 @@ Config::Config(json in){
             landing["capture_max_speed_z_m_s"]=landing.at("max_speed_z_m_s");
     }
     validateLanding(j.at("landing"));
+    validateArm(j.at("arm"));
     camera=integer(j,"camera_index",0,63);width=integer(j,"width",160,3840);height=integer(j,"height",120,2160);
     fps=integer(j,"fps",1,400);threads=integer(j,"detector_threads",1,8);jpeg=integer(j,"jpeg_quality",40,95);
     detection_workers=integer(j,"detection_workers",1,4);detection_timeout_ms=number(j,"detection_timeout_ms",5,500);
     preview_overlay_timeout_ms=number(j,"preview_overlay_timeout_ms",10,1000);
     preview_fps=integer(j,"preview_fps",1,30);full_interval=integer(j,"roi_full_scan_interval",1,30);
-    for(const char* k:{"calibrated","roi_enabled","bind_cores","realtime_scheduling","background_discovery"})if(!j[k].is_boolean())throw std::runtime_error(std::string(k)+" must be boolean");
+    roi_margin_scale=number(j,"roi_margin_scale",1,4);
+    for(const char* k:{"calibrated","roi_enabled","bind_cores","realtime_scheduling","background_discovery","highlight_mode"})if(!j[k].is_boolean())throw std::runtime_error(std::string(k)+" must be boolean");
     calibrated=j["calibrated"];roi=j["roi_enabled"];bind=j["bind_cores"];realtime=j["realtime_scheduling"];
     background=j["background_discovery"];
-    exposure_mode=j["exposure_mode"].get<std::string>();exposure_dynamic=j["exposure_dynamic_framerate"].get<std::string>();exposure_ms=number(j,"exposure_ms",.1,500);
+    highlight=j["highlight_mode"];highlight_compensation=number(j,"highlight_compensation",0,100);
+    exposure_mode=j["exposure_mode"].get<std::string>();exposure_dynamic=j["exposure_dynamic_framerate"].get<std::string>();exposure_us=number(j,"exposure_us",1,500000);
     if(exposure_mode!="keep"&&exposure_mode!="auto"&&exposure_mode!="manual")throw std::runtime_error("exposure_mode must be keep, auto or manual");
     if(exposure_dynamic!="keep"&&exposure_dynamic!="on"&&exposure_dynamic!="off")throw std::runtime_error("exposure_dynamic_framerate must be keep, on or off");
     tag_mm=number(j,"tag_size_m",.001,10)*1000;fx=number(j,"fx",.001,100000);fy=number(j,"fy",.001,100000);
@@ -205,7 +236,12 @@ json resultJson(const Result& v,bool full){
             for(const char* key:{"rotation_matrix","reference_definition","mount_definition"})pose["aircraft_attitude"].erase(key);
         }
         json tag={{"id",t.id},{"hamming",t.hamming},{"decision_margin",t.margin},{"pose",pose}};
-        if(full){json corners=json::array();for(auto p:t.corners)corners.push_back({p.x,p.y});tag["corners_px"]=corners;tag["center_px"]={t.center.x,t.center.y};}tags.push_back(tag);}
+        json corners=json::array();
+        for(const auto& p:t.corners)corners.push_back({p.x,p.y});
+        tag["corners_px"]=std::move(corners);
+        tag["center_px"]={t.center.x,t.center.y};
+        tags.push_back(std::move(tag));
+    }
     json driver=nullptr;if(f.monotonic&&f.driver_ns&&v.ready_ns>=f.driver_ns)driver=(v.ready_ns-f.driver_ns)/1e6;
     json capture={{"camera_frame_id",f.id},{"driver_timestamp_ns",f.driver_ns},{"driver_timestamp_clock",f.monotonic?"monotonic":"unknown"},
         {"driver_timestamp_source",f.source==1?"start_of_exposure":f.source==0?"end_of_frame":"unknown"},
@@ -217,7 +253,7 @@ json resultJson(const Result& v,bool full){
         {"driver_to_dequeue_ms",f.monotonic&&f.driver_ns&&f.dequeued_ns>=f.driver_ns?json((f.dequeued_ns-f.driver_ns)/1e6):json(nullptr)}};
     return {{"running",true},{"message","摄像头在线"},{"coordinate_unit","mm"},{"coordinate_schema_version",2},
         {"stream_id",std::to_string(v.session)},{"frame_id",f.id},{"timestamp",f.wall},{"published_at",wallSeconds()},
-        {"published_monotonic_ns",v.ready_ns},{"capture",capture},{"capture_timing",capture},{"tags",tags},{"fps",v.fps},
+        {"published_monotonic_ns",v.ready_ns},{"capture",capture},{"capture_timing",capture},{"tags",std::move(tags)},{"fps",v.fps},
         {"frame_age_ms",(v.ready_ns-f.decoded_ns)/1e6},{"driver_to_coordinates_ms",driver},{"scan_mode",scanName(v.scan)},
         {"roi_skip_reason",reasonName(v.reason)},{"roi_area_ratio",v.area},{"roi_candidate_area_ratio",v.candidate_area},
         {"gray_ms",v.gray_ms},{"detector_ms",v.detector_ms},{"pose_ms",v.pose_ms},{"detect_ms",v.detect_ms},

@@ -1,39 +1,61 @@
-const $ = id => document.getElementById(id), form = $('settings');
-let loaded = false, coordinateStreamLive = false;
+const $ = id => document.getElementById(id);
+const livePanel = $('panel-overview'), feed = $('feed');
+const video = feed.parentElement;
+let cameraRunning = null, cameraPending = false, cameraRevision = 0;
+let streamOpen = false, coordinateStreamLive = false, statusAvailable = false, latestCoordinates, lastStatus;
+let coordinateRenderPending = false, previewImageReady = false, previewFailed = false;
+
 async function post(url, data) {
   systemLog.event('command', {path:url, event:'request'});
   try {
-    const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data || {})});
-    const j = await r.json(); if (!r.ok) throw Error(j.error || '操作失败');
+    const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(data || {}), signal:AbortSignal.timeout(18000)});
+    const j = await r.json().catch(() => null);
+    if (!r.ok || j == null) throw Error(j?.error || '板卡返回异常响应（HTTP ' + r.status + '）');
     systemLog.event('command', {path:url, event:'success', response:j});
     return j;
   } catch (e) {
     systemLog.event('command', {path:url, event:'error', error:e.message});
+    if (e.name === 'TimeoutError' || e instanceof TypeError) throw Error('板卡未确认操作，请检查连接和当前状态。');
     throw e;
   }
 }
-function fill(c) {
-  if (c.landing) fillLanding(c.landing);
-  if (c.bind_cores != null) form.elements.detector_threads.max = c.bind_cores ? c.worker_cpus.length : 8;
-  for (const [key, value] of Object.entries(c)) {
-    if (key === 'tag_size_m') { form.elements.tag_size_mm.value = value * 1000; continue; }
-    const e = form.elements.namedItem(key); if (!e) continue;
-    if (e.type === 'checkbox') e.checked = value;
-    else e.value = Array.isArray(value) ? value.join(', ') : value;
+
+function updateCameraButtons() {
+  $('start').disabled = cameraPending || cameraRunning !== false;
+  $('stop').disabled = cameraPending || cameraRunning === false || (!statusAvailable && !coordinateStreamLive);
+}
+
+function setCameraState(running) {
+  const changed = cameraRunning !== running;
+  cameraRunning = running;
+  workspace.show('badge', running === null ? '相机状态未知' : running ? '相机在线' : '相机已停止',
+    running === null ? 'error' : running ? 'ok' : '');
+  updateCameraButtons();
+  if (changed) {
+    updatePreview();
+    document.dispatchEvent(new CustomEvent('camerastatechange', {detail:running}));
   }
 }
+
+function emptyRow(body, columns, text) {
+  const cell = body.insertRow().insertCell();
+  cell.colSpan = columns;
+  cell.textContent = text;
+}
+
 function renderCoordinates(s) {
-  $('badge').textContent = s.running ? '● 摄像头在线' : '○ 摄像头离线';
-  $('badge').className = 'badge'+(s.running ? ' online' : '');
-  $('message').textContent = s.message;
-  const tags = s.running ? s.tags : [];
-  $('count').textContent = s.deadline_starved ? '— TAGS' : tags.length+' TAGS';
+  const tags = s.running ? s.tags || [] : [];
+  workspace.show('message', s.message || (s.running ? '相机运行中' : '相机已停止'));
+  workspace.show('count', s.running && !s.deadline_starved ? String(tags.length) : '—');
   const body = $('tags'); body.replaceChildren();
   const cameras = $('cameraPositions'); cameras.replaceChildren();
   const attitudes = $('aircraftAttitudes'); attitudes.replaceChildren();
-  if (!tags.length) { const td = attitudes.insertRow().insertCell(); td.colSpan = 5; td.textContent = s.running ? '等待有效的底部标签姿态' : '摄像头离线，姿态已失效'; }
-  if (!tags.length) { const td = body.insertRow().insertCell(); td.colSpan = 7; td.textContent = s.running ? (s.deadline_starved ? '暂无满足坐标发布截止时间的结果' : '本帧未检测到 tag36h11') : '摄像头离线，坐标已失效'; }
-  if (!tags.length) { const td = cameras.insertRow().insertCell(); td.colSpan = 7; td.textContent = s.running ? (s.deadline_starved ? '等待有效坐标，预览检测结果单独显示' : '等待目标板位姿') : '摄像头离线，位置已失效'; }
+  if (!tags.length) {
+    emptyRow(attitudes, 5, s.running ? '等待有效的标签姿态' : '暂无有效姿态');
+    emptyRow(body, 7, s.running ? (s.deadline_starved ? '暂无满足发布截止时间的结果' : '本帧未检测到 tag36h11') : '暂无有效坐标');
+    emptyRow(cameras, 7, s.running ? '等待有效的标签位姿' : '暂无有效相机位置');
+  }
   for (const t of tags) {
     const p = t.pose, row = body.insertRow();
     // Older already-open pages/servers may still emit metres during deployment.
@@ -54,98 +76,293 @@ function renderCoordinates(s) {
   if (s.frame_id != null) {
     const driver = s.driver_to_coordinates_ms;
     const reference=s.capture?.timestamp_reference === 'uvc_host_timestamp_without_hw_refinement' ? 'UVC 主机时间，未做硬件 PTS 校正' : (s.capture?.driver_timestamp_source ?? '不可用');
-    $('coordinateStatus').textContent = `${coordinateStreamLive ? '坐标逐帧推送' : '状态轮询'} · 帧 ${s.frame_id} · 解码后 ${s.frame_age_ms?.toFixed(2) ?? '—'} ms · 驱动时间戳到坐标 ${driver?.toFixed(2) ?? '不可用'} ms · 时间戳 ${reference}`;
+    workspace.show('coordinateStatus', `帧 ${s.frame_id} · 解码后 ${s.frame_age_ms?.toFixed(2) ?? '—'} ms · 驱动时间戳到坐标 ${driver?.toFixed(2) ?? '不可用'} ms · ${reference}`);
+  } else {
+    workspace.show('coordinateStatus', s.running ? '等待首个有效坐标帧' : '—');
   }
 }
+
+function queueCoordinates(value = latestCoordinates) {
+  latestCoordinates = value;
+  if (coordinateRenderPending || livePanel.hidden || !value) return;
+  coordinateRenderPending = true;
+  requestAnimationFrame(() => {
+    coordinateRenderPending = false;
+    if (!livePanel.hidden) renderCoordinates(latestCoordinates);
+  });
+}
+
+function renderConnection() {
+  if (coordinateStreamLive) workspace.show('streamBadge', '坐标实时推送', 'ok');
+  else if (streamOpen) workspace.show('streamBadge', '坐标已连接 · 等待帧', 'pending');
+  else if (statusAvailable) workspace.show('streamBadge', '坐标轮询 · 正在重连', 'warning');
+  else workspace.show('streamBadge', '坐标连接中断', 'error');
+}
+
 const coordinateEvents = new EventSource('/api/coordinates/stream');
+coordinateEvents.onopen = () => {
+  streamOpen = true;
+  renderConnection();
+};
 coordinateEvents.addEventListener('coordinates', event => {
   try {
     const coordinates = JSON.parse(event.data);
-    coordinateStreamLive = true;
+    if (!coordinateStreamLive) {
+      coordinateStreamLive = true;
+      renderConnection();
+    }
     systemLog.update('coordinates', coordinates, event.lastEventId);
-    renderCoordinates(coordinates);
+    if (!cameraPending && cameraRunning !== coordinates.running) setCameraState(coordinates.running);
+    if (!cameraPending) queueCoordinates(coordinates);
   } catch (e) {
     systemLog.error('coordinates', e.message);
-    $('coordinateStatus').textContent = '坐标事件解析失败：'+e.message;
   }
 });
 coordinateEvents.onerror = () => {
+  streamOpen = false;
   coordinateStreamLive = false;
   systemLog.error('coordinates', '坐标推送连接中断');
-  $('coordinateStatus').textContent = '坐标推送重连中，暂用状态轮询';
-  $('tags').textContent = '连接中断，等待新坐标';
-  $('cameraPositions').textContent = '连接中断，相机位置待更新';
-  $('aircraftAttitudes').textContent = '连接中断，姿态已失效';
+  renderConnection();
+  if (statusAvailable) queueCoordinates(lastStatus);
+  else clearConnection();
 };
-function updatePreview() {
-  const enabled = $('previewEnabled').checked;
-  if (enabled) $('feed').src = '/video_feed';
-  else { $('feed').removeAttribute('src'); $('feed').classList.add('hidden'); $('empty').textContent = '视频预览已关闭，坐标检测持续运行'; }
+
+function clearConnection() {
+  setCameraState(null);
+  queueCoordinates({running:false, message:'与板卡的连接中断，正在重试。'});
 }
-$('previewEnabled').onchange = updatePreview;
+
+function previewIndicator(s = lastStatus) {
+  if (!$('previewEnabled').checked || !cameraRunning || livePanel.hidden || !s) {
+    workspace.show('previewStatus', '');
+    return;
+  }
+  if (previewFailed) {
+    workspace.show('previewStatus', '预览连接失败，可关闭后重新开启。', 'error');
+    return;
+  }
+  if (!previewImageReady) {
+    workspace.show('previewStatus', '正在等待首帧…', 'pending');
+    return;
+  }
+  const detection = s.preview_tag_count == null ? '等待检测标注' : `本预览帧检出 ${s.preview_tag_count} 个目标`;
+  workspace.show('previewStatus', `${detection} · 标注帧龄 ${s.preview_detection_age_ms?.toFixed(1) ?? '—'} ms`);
+}
+
+function updatePreview() {
+  const requested = $('previewEnabled').checked;
+  const enabled = requested && cameraRunning && !livePanel.hidden;
+  if (enabled && !feed.hasAttribute('src')) {
+    previewFailed = false;
+    feed.src = '/video_feed';
+  } else if (!enabled && feed.hasAttribute('src')) {
+    feed.removeAttribute('src');
+    previewImageReady = previewFailed = false;
+    video.style.aspectRatio = '';
+  }
+  feed.hidden = !enabled || !previewImageReady;
+  video.classList.toggle('is-idle', !enabled || previewFailed);
+  $('empty').hidden = !feed.hidden;
+  workspace.show('empty', !requested ? '视频预览已关闭' : cameraRunning === null ? '相机状态未知' :
+    !cameraRunning ? '相机未运行' : previewFailed ? '视频预览连接失败' : '正在连接视频预览…');
+  previewIndicator();
+}
+
+feed.addEventListener('load', () => {
+  if (!feed.hasAttribute('src') || !feed.naturalWidth || previewImageReady) return;
+  previewImageReady = true;
+  video.style.aspectRatio = `${feed.naturalWidth} / ${feed.naturalHeight}`;
+  updatePreview();
+});
+feed.addEventListener('error', () => {
+  if (!feed.hasAttribute('src') || livePanel.hidden) return;
+  previewFailed = true;
+  previewImageReady = false;
+  updatePreview();
+});
+$('previewEnabled').addEventListener('change', updatePreview);
+document.addEventListener('workspacechange', () => {
+  updatePreview();
+  queueCoordinates();
+});
+
 async function poll() {
+  const revision = cameraRevision;
   try {
-    const r = await fetch('/api/status', {cache:'no-store'}); if (!r.ok) throw Error('服务不可用');
+    const r = await fetch('/api/status', {cache:'no-store', signal:AbortSignal.timeout(2500)}); if (!r.ok) throw Error('服务不可用');
     const s = await r.json();
     systemLog.update('status', s);
-    if (!loaded) { fill(s.config); loaded = true; }
-    if (!coordinateStreamLive || s.deadline_starved) renderCoordinates(s);
-    $('fps').textContent = s.fps+' FPS';
-    $('resolution').textContent = s.resolution ? s.resolution.join(' × ') : '—';
-    $('feed').classList.toggle('hidden', !s.running || !$('previewEnabled').checked);
-    $('empty').textContent = $('previewEnabled').checked ? s.message : '视频预览已关闭，坐标检测持续运行';
-    $('accuracy').textContent = s.config.calibrated ? '已输入标定参数' : '未标定 · 估算坐标，仅供预览';
+    configuration.load(s.config);
+    if (revision !== cameraRevision || cameraPending) return;
+    statusAvailable = true;
+    lastStatus = s;
+    renderConnection();
+    setCameraState(s.running);
+    if (!coordinateStreamLive || s.deadline_starved || !s.running) queueCoordinates(s);
+    workspace.show('fps', s.running && Number.isFinite(s.fps) ? s.fps.toFixed(1) + ' FPS' : '—');
+    workspace.show('resolution', s.running && s.resolution ? s.resolution.join(' × ') : '—');
+    workspace.show('accuracy', s.config.calibrated ? '使用已标定内参' : '未标定 · 估算坐标',
+      s.config.calibrated ? '' : 'warning');
     const ms = value => value == null ? '—' : value.toFixed(3);
     $('timings').textContent = `输入 ${s.capture_format ?? '—'} / ${s.capture_fps?.toFixed(1) ?? '—'} FPS · 检测 ${ms(s.detector_ms)} ms · 位姿 ${ms(s.pose_ms)} ms · ${s.scan_mode ?? 'full'} / ${s.roi_skip_reason ?? '—'} · 搜索面积 ${((s.roi_area_ratio ?? 1)*100).toFixed(0)}% · 后台全图 ${s.runtime?.background_discovery ? ms(s.discovery_ms)+' ms（独立线程）' : '关闭'} · 绘制 ${ms(s.draw_ms ?? 0)} ms · 编码 ${ms(s.encode_ms ?? 0)} ms`;
     const pipeline=s.detection_pipeline || {};
     const parallelStats=$('parallelStats'); if(parallelStats) parallelStats.textContent = `并行 ${pipeline.workers ?? s.config?.detection_workers ?? '—'} 路 · 内部 ${s.runtime?.lane_threads?.join('+') ?? '—'} 线程 · 截止 ${pipeline.timeout_ms ?? s.config?.detection_timeout_ms ?? '—'} ms · 已发布 ${pipeline.published ?? 0} · 超时丢弃 ${(pipeline.expired_jobs ?? 0)+(pipeline.expired_pending ?? 0)+(pipeline.expired_before_publish ?? 0)} · 等待帧覆盖 ${pipeline.pending_replaced ?? 0} · 迟到结果 ${pipeline.late_results ?? 0} · 发布越限 ${pipeline.publication_deadline_overruns ?? 0}`;
-    const previewStatus=$('previewStatus'); if(previewStatus) { const mode=!$('previewEnabled').checked ? '已关闭' : s.preview_tag_count == null ? '实时画面 · 等待检测结果（不表示未检出）' : s.preview_tag_count ? `已检出 ${s.preview_tag_count} 个目标` : '本帧已检测 · 未检出目标'; previewStatus.textContent = `预览：${mode} · 标注窗口 ${s.config.preview_overlay_timeout_ms ?? 100} ms · 标注帧龄（选帧时）${s.preview_detection_age_ms == null ? '—' : s.preview_detection_age_ms.toFixed(1)} ms`; }
+    previewIndicator(s);
     const timing=s.capture_timing || {}, controls=s.camera_controls || {};
-    const exposure=controls.exposure_value_is_manual ? `${controls.exposure_absolute_100us/10} ms（手动）` : '自动/保持（自动曝光实际值未测量）';
+    const exposure=controls.exposure_value_is_manual ? `${controls.requested_exposure_us ?? controls.exposure_absolute_100us * 100} μs（请求；V4L2 档位 ${controls.exposure_absolute_100us} × 100 μs）` : '自动/保持（自动曝光实际值未测量）';
     $('captureTiming').textContent = `驱动时间戳→取到压缩帧 ${ms(timing.driver_to_dequeue_ms)} ms · 解码 ${ms(timing.decode_ms)} ms · 到达间隔 ${ms(timing.arrival_interval_ms)} ms · 图像 ${((timing.encoded_bytes || 0)/1024).toFixed(1)} KiB · 曝光 ${exposure} · 动态帧率 ${controls.dynamic_framerate == null ? '不可用' : controls.dynamic_framerate ? '允许' : '关闭'}（控制值为启动时读取）`;
   } catch (e) {
     systemLog.error('status', e.message);
-    $('message').textContent = e.message;
-    if (!coordinateStreamLive) { $('badge').textContent = '服务断开'; $('tags').textContent = '连接断开，坐标已失效'; $('cameraPositions').textContent = '连接断开，相机位置已失效'; $('aircraftAttitudes').textContent = '连接断开，姿态已失效'; }
+    if (revision !== cameraRevision || cameraPending) return;
+    statusAvailable = false;
+    renderConnection();
+    workspace.show('fps', '—');
+    workspace.show('resolution', '—');
+    if (!coordinateStreamLive) clearConnection();
   } finally { setTimeout(poll, 1000); }
 }
-form.addEventListener('submit', async e => {
-  e.preventDefault(); const button = form.querySelector('button'); button.disabled = true;
-  try {
-    const c = {};
-    for (const key of ['camera_index','width','height','fps','fx','fy','cx','cy','quad_decimate','detector_threads','detection_workers','detection_timeout_ms','jpeg_quality','preview_fps','preview_overlay_timeout_ms','roi_full_scan_interval']) c[key] = Number(form.elements.namedItem(key).value);
-    c.tag_size_m = Number(form.elements.tag_size_mm.value) / 1000;
-    c.capture_format = form.elements.capture_format.value; c.calibrated = form.elements.calibrated.checked;
-    c.roi_enabled = form.elements.roi_enabled.checked; c.distortion = form.elements.distortion.value.split(',').map(v => Number(v.trim()));
-    c.background_discovery = form.elements.background_discovery.checked;
-    c.exposure_mode = form.elements.exposure_mode.value;
-    c.exposure_ms = Number(form.elements.exposure_ms.value);
-    c.exposure_dynamic_framerate = form.elements.exposure_dynamic_framerate.value;
-    c.landing = readLanding();
-    await post('/api/config', c); $('formMessage').textContent = '已保存，正在连接摄像头';
-  } catch (e) { $('formMessage').textContent = e.message; }
-  finally { button.disabled = false; }
-});
-for (const action of ['start','stop']) $(action).onclick = async () => {
-  try { await post('/api/camera/'+action); } catch (e) { $('message').textContent = e.message; }
-};
-$('calibration').onchange = async e => {
-  try {
-    const c = JSON.parse(await e.target.files[0].text());
-    for (const key of ['width','height','fx','fy','cx','cy','distortion']) if (!(key in c)) throw Error('标定文件缺少 '+key);
-    fill(c); form.elements.calibrated.checked = true; $('formMessage').textContent = '已载入内参，请点击保存并重新连接';
-  } catch (e) { $('formMessage').textContent = '导入失败：'+e.message; }
-};
+for (const action of ['start', 'stop']) {
+  const button = $(action), starting = action === 'start';
+  button.onclick = async () => {
+    cameraPending = true;
+    cameraRevision++;
+    updateCameraButtons();
+    workspace.busy(button, true);
+    workspace.show('cameraFeedback', starting ? '正在启动相机…' : '正在停止相机…', 'pending');
+    try {
+      await post('/api/camera/' + action);
+      setCameraState(starting);
+      if (!starting) queueCoordinates({running:false});
+      workspace.show('cameraFeedback', starting ? '相机已启动。' : '相机已停止。', 'ok');
+    } catch (error) {
+      workspace.show('cameraFeedback', error.message, 'error');
+    } finally {
+      cameraPending = false;
+      workspace.busy(button, false);
+      updateCameraButtons();
+    }
+  };
+}
 updatePreview(); poll();
+const diagnosticsPanel = $('panel-diagnostics');
+let runtimeTimer, runtimePending = false;
+const cpuPercent = value => Number.isFinite(value) ? value.toFixed(1) + '%' : '—';
+const temperatureLabels = {cpub_thermal_zone:'CPU 大核', cpul_thermal_zone:'CPU 小核',
+  ddr_thermal_zone:'DDR', npu_thermal_zone:'NPU', gpu_thermal_zone:'GPU', skin_zone:'表面'};
+
+function boardCoreRoles(config, active) {
+  const roles = new Map();
+  if (!config?.bind_cores) return roles;
+  function add(cpus, label) {
+    for (const cpu of new Set(cpus.filter(Number.isInteger))) {
+      roles.set(cpu, [...(roles.get(cpu) || []), label]);
+    }
+  }
+  add(config.web_cpus || [], 'Web 服务');
+  add([config.publish_cpu], '坐标发布');
+  add([config.preview_cpu], '视频预览');
+  add([config.capture_cpu], '相机采集与解码');
+  add([config.control_cpu], 'MAVLink 与位置闭环');
+  add(active?.lane_cpus?.length > 1 ? active.lane_cpus.flat()
+    : [config.detect_cpu, ...(config.worker_cpus || [])], '前台 Tag 检测');
+  if (config.background_discovery && config.roi_enabled) {
+    add([config.discovery_cpu, ...(config.discovery_worker_cpus || [])], '后台全图搜索');
+  }
+  return roles;
+}
+
+function boardThreadTask(thread, isEngine, frontWorkers, backgroundWorkers) {
+  if (!isEngine) return 'Web 服务';
+  if (backgroundWorkers.has(thread.tid) || thread.name === 'apt-discover') return '后台全图搜索';
+  if (frontWorkers.has(thread.tid) || /^apt-detect\d+$/.test(thread.name)) return '前台 Tag 检测';
+  return {'apt-capture':'相机采集与解码', 'apt-publish':'坐标发布',
+    'apt-preview':'视频预览', 'apt-mavlink':'MAVLink 与位置闭环'}[thread.name] || '引擎其他线程';
+}
+
+function renderBoardPerformance(runtime) {
+  const temps = runtime.temperatures || [], cores = runtime.cores || [];
+  $('boardTemperatures').textContent = temps.length
+    ? '温度 · ' + temps.map(t => `${temperatureLabels[t.name] || t.name} ${t.celsius.toFixed(1)} °C`).join(' · ')
+    : '温度传感器数据不可用';
+  const interval = runtime.sample_interval_s;
+  $('boardCores').textContent = cores.length
+    ? interval > 0
+      ? `CPU 采样区间 · 近 ${interval.toFixed(1)} 秒`
+      : '正在采集 CPU 占用率…'
+    : '核心占用率不可用';
+  const config = statusAvailable ? lastStatus?.config : null;
+  const engine = statusAvailable && lastStatus?.running &&
+    lastStatus.runtime?.engine_pid === runtime.engine_pid ? lastStatus.runtime : null;
+  const roles = boardCoreRoles(config, engine);
+  const frontWorkers = new Set(engine?.worker_tids);
+  const backgroundWorkers = new Set(engine?.discovery_worker_tids);
+  const taskLoad = new Map(), pinnedLoad = new Map();
+  const threads = [...(runtime.threads || [])].sort((a,b) =>
+    (b.cpu_percent ?? -1) - (a.cpu_percent ?? -1) || a.tid - b.tid);
+  const body = $('boardThreads');
+  body.replaceChildren();
+  if (!threads.length) {
+    const cell = body.insertRow().insertCell();
+    cell.colSpan = 7;
+    cell.textContent = '线程数据不可用';
+  }
+  for (const thread of threads) {
+    const row = body.insertRow();
+    const isEngine = thread.pid === runtime.engine_pid;
+    const task = boardThreadTask(thread, isEngine, frontWorkers, backgroundWorkers);
+    const usage = thread.cpu_percent;
+    if (Number.isFinite(usage)) {
+      taskLoad.set(task, (taskLoad.get(task) || 0) + usage);
+      if (/^\d+$/.test(thread.cpus)) {
+        const cpu = Number(thread.cpus);
+        pinnedLoad.set(cpu, (pinnedLoad.get(cpu) || 0) + usage);
+      }
+    }
+    for (const value of [isEngine ? '引擎' : 'Web', task, thread.name, thread.tid, cpuPercent(usage),
+      thread.last_cpu ?? '—', thread.cpus || '—']) row.insertCell().textContent = value;
+  }
+  const busiest = [...taskLoad].filter(([, usage]) => usage > 0).sort((a,b) => b[1] - a[1]).slice(0,3);
+  $('boardTaskLoad').textContent = busiest.length
+    ? '最忙任务 · ' + busiest.map(([task, usage]) => `${task} ${cpuPercent(usage)}`).join(' · ')
+    : taskLoad.size ? '本次采样未记录到服务线程负载' : '等待线程负载样本…';
+  const coreRows = $('boardCoreRows');
+  coreRows.replaceChildren();
+  if (!cores.length) {
+    const cell = coreRows.insertRow().insertCell();
+    cell.colSpan = 4;
+    cell.textContent = '核心数据不可用';
+  }
+  for (const core of cores) {
+    const row = coreRows.insertRow();
+    const label = roles.get(core.cpu)?.join(' / ') ??
+      (config ? (config.bind_cores ? '未分配 AprilTag 专用任务' : '未启用绑核') : '等待绑核配置');
+    for (const value of [`CPU ${core.cpu}`, label, cpuPercent(core.cpu_percent),
+      cpuPercent(pinnedLoad.get(core.cpu))]) row.insertCell().textContent = value;
+  }
+}
 async function runtimePoll() {
+  if (runtimePending) return;
+  runtimePending = true;
   try {
-    const response = await fetch('/api/runtime', {cache:'no-store'});
+    const response = await fetch('/api/runtime', {cache:'no-store', signal:AbortSignal.timeout(3000)});
     if (!response.ok) throw Error('运行信息不可用');
     const runtime = await response.json();
     systemLog.update('runtime', runtime);
     $('runtime').textContent = `C++ 引擎 PID ${runtime.engine_pid} · Web PID ${runtime.web_pid} · `+
       runtime.frequency.map(p => `${p.policy} ${Number(p.scaling_cur_freq)/1000} MHz（请求 ${Number(p.scaling_min_freq)/1000}–${Number(p.scaling_max_freq)/1000}）`).join(' · ');
-  } catch (error) { systemLog.error('runtime', error.message); $('runtime').textContent = error.message; }
-  finally { setTimeout(runtimePoll, 10000); }
+    renderBoardPerformance(runtime);
+  } catch (error) {
+    systemLog.error('runtime', error.message);
+    $('runtime').textContent = '运行信息暂时不可用，正在重试。';
+    renderBoardPerformance({});
+  } finally {
+    runtimePending = false;
+    runtimeTimer = setTimeout(runtimePoll, diagnosticsPanel.hidden ? 10000 : 1000);
+  }
 }
+document.addEventListener('workspacechange', () => {
+  if (diagnosticsPanel.hidden) return;
+  clearTimeout(runtimeTimer);
+  runtimePoll();
+});
 runtimePoll();

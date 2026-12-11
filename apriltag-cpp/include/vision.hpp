@@ -19,7 +19,7 @@ public:
     explicit Vision(const Config& cfg);
     ~Vision();
     Vision(const Vision&)=delete;Vision& operator=(const Vision&)=delete;
-    void process(const cv::Mat& gray,Result& out,const Result* hints=nullptr,bool periodic=true,bool roi_only=false);
+    void process(const cv::Mat& gray,Result& out,const Result* hints=nullptr,bool periodic=true,bool roi_only=false,bool reacquiring=false);
     void discover(const cv::Mat& gray,Result& out);
     std::vector<int> worker_tids;
 };

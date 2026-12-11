@@ -71,14 +71,14 @@ void Vision::discover(const cv::Mat& gray,Result& out){
     if(!out.count&&configured<2.f)detect(gray,{0,0},out);
     out.detector_ms=(nowNs()-start)/1e6;
 }
-void Vision::process(const cv::Mat& gray,Result& out,const Result* hints,bool periodic,bool roi_only){
+void Vision::process(const cv::Mat& gray,Result& out,const Result* hints,bool periodic,bool roi_only,bool reacquiring){
     if(gray.type()!=CV_8UC1||gray.empty())throw std::runtime_error("Vision requires uint8 grayscale");
     uint64_t start=nowNs();int w=gray.cols,h=gray.rows;
     double sx=double(w)/cfg_.width,sy=double(h)/cfg_.height;
     cv::Matx33d k(cfg_.calibrated?cfg_.fx*sx:w,0,cfg_.calibrated?cfg_.cx*sx:w/2.,0,cfg_.calibrated?cfg_.fy*sy:w,cfg_.calibrated?cfg_.cy*sy:h/2.,0,0,1);
     cv::Mat dist(1,5,CV_64F,cfg_.distortion.data());
     uint64_t prepared=nowNs();out.scan=Full;out.area=out.candidate_area=1;
-    out.reason=!cfg_.roi?Disabled:!previous_count_?NoTracks:w!=old_w_||h!=old_h_?ResolutionChanged:Periodic;
+    out.reason=!cfg_.roi?Disabled:reacquiring||!previous_count_?NoTracks:w!=old_w_||h!=old_h_?ResolutionChanged:Periodic;
     cv::Rect region;bool use=false;
     uint64_t max_age=std::max(uint64_t(200000000),uint64_t(2000000000ULL/cfg_.fps));
     if(roi_only)max_age=std::max(max_age,uint64_t(350000000));
@@ -90,11 +90,13 @@ void Vision::process(const cv::Mat& gray,Result& out,const Result* hints,bool pe
     }
     bool fresh=hints&&hints->frame&&hints->frame->gray.size()==gray.size()&&hints->meta.decoded_ns&&
         out.meta.decoded_ns>=hints->meta.decoded_ns&&out.meta.decoded_ns-hints->meta.decoded_ns<=max_age&&out.meta.id>=hints->meta.id;
-    bool tracked=previous_count_&&w==old_w_&&h==old_h_;
+    bool tracked=!reacquiring&&previous_count_&&w==old_w_&&h==old_h_;
     if(cfg_.roi&&((tracked&&(!periodic||since_full_<cfg_.full_interval-1))||(roi_only&&fresh&&hints->count))){
-        cv::Vec4d predicted=box_+velocity_;double dx=std::max(std::abs(velocity_[0]),std::abs(velocity_[2])),dy=std::max(std::abs(velocity_[1]),std::abs(velocity_[3]));
+        const cv::Vec4d motion=tracked?velocity_:cv::Vec4d{};
+        cv::Vec4d predicted=box_+motion;double dx=std::max(std::abs(motion[0]),std::abs(motion[2])),dy=std::max(std::abs(motion[1]),std::abs(motion[3]));
         double fraction=stable_>=3?.18:.30;
-        double px=std::max((box_[2]-box_[0])*fraction,16.)+dx*1.5,py=std::max((box_[3]-box_[1])*fraction,16.)+dy*1.5;
+        double px=(std::max(tracked?(box_[2]-box_[0])*fraction:0.,16.)+dx*1.5)*cfg_.roi_margin_scale;
+        double py=(std::max(tracked?(box_[3]-box_[1])*fraction:0.,16.)+dy*1.5)*cfg_.roi_margin_scale;
         cv::Vec4d bounds(std::min(box_[0],predicted[0])-px,std::min(box_[1],predicted[1])-py,std::max(box_[2],predicted[2])+px,std::max(box_[3],predicted[3])+py);
         // Hints only enlarge the search region. Their old corners/poses are
         // never copied into this frame's output or into tracking history.
@@ -104,7 +106,9 @@ void Vision::process(const cv::Mat& gray,Result& out,const Result* hints,bool pe
             size_t known=0,found=0;if(tracked)for(size_t n=0;n<previous_count_;++n)known+=previous_[n].id==hints->tags[i].id;
             for(size_t n=0;n<hints->count;++n)found+=hints->tags[n].id==hints->tags[i].id;
             if(known>=found)continue;
-            for(auto p:hints->tags[i].corners){bounds[0]=std::min(bounds[0],p.x-std::max(px,24.));bounds[1]=std::min(bounds[1],p.y-std::max(py,24.));bounds[2]=std::max(bounds[2],p.x+std::max(px,24.));bounds[3]=std::max(bounds[3],p.y+std::max(py,24.));}added=true;
+            const double hint_px=std::max(px,24.*cfg_.roi_margin_scale);
+            const double hint_py=std::max(py,24.*cfg_.roi_margin_scale);
+            for(auto p:hints->tags[i].corners){bounds[0]=std::min(bounds[0],p.x-hint_px);bounds[1]=std::min(bounds[1],p.y-hint_py);bounds[2]=std::max(bounds[2],p.x+hint_px);bounds[3]=std::max(bounds[3],p.y+hint_py);}added=true;
         }
         int x0=std::clamp(int(std::floor(bounds[0])),0,w),y0=std::clamp(int(std::floor(bounds[1])),0,h);
         int x1=std::clamp(int(std::ceil(bounds[2])),0,w),y1=std::clamp(int(std::ceil(bounds[3])),0,h);

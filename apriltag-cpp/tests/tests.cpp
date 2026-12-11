@@ -30,6 +30,18 @@ int main(){try{
     bool rejected=false;try{Config bad(json{{"detector_threads",8}});}catch(...){rejected=true;}require(rejected,"Invalid worker count accepted");
     rejected=false;try{Config bad(json{{"fx",0}});}catch(...){rejected=true;}require(rejected,"Invalid camera model accepted");
     rejected=false;try{Config bad(json{{"exposure_mode","invalid"}});}catch(...){rejected=true;}require(rejected,"Invalid exposure mode accepted");
+    require(Config(json{{"exposure_us",50}}).exposure_us==50,"Sub-100 us exposure was rejected");
+    require(Config(json{{"exposure_ms",.05}}).exposure_us==50,"Legacy millisecond exposure was not migrated");
+    rejected=false;try{Config bad(json{{"highlight_compensation",101}});}catch(...){rejected=true;}require(rejected,"Out-of-range highlight compensation accepted");
+    require(Config().roi_margin_scale==1,"Legacy ROI margin changed");
+    for(double value:{0.5,4.1}){
+        rejected=false;try{Config bad(json{{"roi_margin_scale",value}});}catch(...){rejected=true;}
+        require(rejected,"Out-of-range ROI margin accepted");
+    }
+    cv::Mat tones(64,128,CV_8UC1,cv::Scalar(30));tones(cv::Rect(64,0,64,64)).setTo(220);cv::Mat unchanged,compensated;
+    compensateHighlights(tones,unchanged,0);require(cv::norm(tones,unchanged,cv::NORM_INF)==0,"Zero highlight compensation changed the image");
+    compensateHighlights(tones,compensated,35);require(compensated.at<uint8_t>(32,16)>tones.at<uint8_t>(32,16),"Highlight compensation did not lift dark pixels");
+    require(compensated.at<uint8_t>(32,112)<tones.at<uint8_t>(32,112),"Highlight compensation did not suppress highlights");
     const cv::Vec3d camera_board(120,-80,800),camera_tag(120,80,-800);
     for(const auto& rotation_vector:std::array<cv::Vec3d,4>{{{0,0,0},{.2,.1,0},{-.3,.15,.8},{.1,.2,2.8}}}){
         Tag simulated;simulated.has_pose=true;simulated.approximate=false;simulated.rvec=rotation_vector;cv::Rodrigues(rotation_vector,simulated.rotation);simulated.translation=-(simulated.rotation*camera_tag);
@@ -41,12 +53,43 @@ int main(){try{
     }
     Config cfg({{"bind_cores",false},{"width",1280},{"height",720},{"calibrated",true},{"fx",800.},{"fy",800.},{"cx",640.},{"cy",360.},{"tag_size_m",.21},{"roi_full_scan_interval",30}});
     Vision vision(cfg);Result r;vision.process(scene(),r);require(r.count==1&&r.tags[0].id==0,"Synthetic AprilTag was not detected");
+    cv::Mat compensated_scene;compensateHighlights(scene(),compensated_scene,35);Vision compensated_vision(cfg);Result compensated_result;compensated_vision.process(compensated_scene,compensated_result);
+    require(compensated_result.count==1&&compensated_result.tags[0].has_pose,"Tag detection failed on compensated image");
     require(r.tags[0].has_pose,"Pose unavailable");require(std::abs(r.tags[0].translation[2]-800.*210/180)<12,"Pose is not in millimetres");
     auto pose=poseJson(r.tags[0]);require(pose["unit"]=="mm"&&std::abs(pose["z"].get<double>()/1000-pose["z_m"].get<double>())<1e-9,"Coordinate schema units wrong");
     r=Result{};vision.process(scene(556),r);require(r.scan==Roi&&r.count==1,"Tracking did not use ROI");
     r=Result{};vision.process(scene(100),r);require(r.scan==Fallback&&r.count==1,"Same-frame full fallback failed");
     cv::Mat blank(720,1280,CV_8UC1,cv::Scalar(255));r=Result{};vision.process(blank,r);require(!r.count,"Stale tag survived missing frame");
     Config periodic=cfg;periodic.j["roi_full_scan_interval"]=2;periodic=Config(periodic.j);Vision other(periodic);
+    auto wider_settings=cfg.j;
+    wider_settings["roi_margin_scale"]=2;
+    Config wider_config(wider_settings);
+    Vision default_roi(cfg),wider_roi(wider_config);
+    Result default_seed,wider_seed,default_jump,wider_jump;
+    default_roi.process(scene(),default_seed);
+    wider_roi.process(scene(),wider_seed);
+    const auto fast_frame=scene(640);
+    default_roi.process(fast_frame,default_jump,nullptr,false,true);
+    wider_roi.process(fast_frame,wider_jump,nullptr,false,true);
+    require(!default_jump.count&&wider_jump.count==1&&wider_jump.scan==Roi&&wider_jump.reason==Predicted,
+        "Wider foreground ROI did not retain a tag after a sudden jump");
+
+    Result old_hint;
+    old_hint.frame=std::make_shared<Frame>();
+    old_hint.frame->gray=scene();
+    old_hint.meta.id=1;
+    old_hint.meta.decoded_ns=1000000000ULL;
+    wider_roi.discover(old_hint.frame->gray,old_hint);
+    Vision default_recovery(cfg),wider_recovery(wider_config);
+    Result default_recovered,wider_recovered;
+    default_recovered.meta.id=2;
+    default_recovered.meta.decoded_ns=1050000000ULL;
+    wider_recovered.meta=default_recovered.meta;
+    const auto recovery_frame=scene(585);
+    default_recovery.process(recovery_frame,default_recovered,&old_hint,false,true);
+    wider_recovery.process(recovery_frame,wider_recovered,&old_hint,false,true);
+    require(!default_recovered.count&&wider_recovered.count==1&&wider_recovered.reason==BackgroundHint,
+        "Wider background hint ROI did not recover a moving tag");
     Result a,b,c;other.process(scene(),a);other.process(scene(),b);other.process(scene(),c);require(a.scan==Full&&b.scan==Roi&&c.scan==Full,"Periodic scan schedule incorrect");
     Vision foreground(periodic),background(periodic);Result tracked;
     foreground.process(scene(),tracked,nullptr,false);
@@ -75,6 +118,20 @@ int main(){try{
     Result delayed;delayed.meta.id=110;delayed.meta.decoded_ns=1800000000ULL;
     dedicated.process(moved,delayed,&hint,false,true);
     require(delayed.count==2&&delayed.reason==BackgroundHint,"Newly completed slow discovery could not seed recovery");
+    Result no_recovery_hint;no_recovery_hint.meta=delayed.meta;
+    dedicated.process(moved,no_recovery_hint,nullptr,false,true,true);
+    require(!no_recovery_hint.count&&no_recovery_hint.area==0,"Reacquisition used the pre-loss ROI without a discovery hint");
+    Result shifted;shifted.meta=hint.meta;shifted.ready_ns=hint.ready_ns;
+    shifted.frame=std::make_shared<Frame>();shifted.frame->gray=scene(220);
+    background.discover(shifted.frame->gray,shifted);
+    require(shifted.count==1,"Reacquisition fixture did not discover the shifted tag");
+    Result reseeded;reseeded.meta=delayed.meta;
+    dedicated.process(moved,reseeded,&hint,false,true);
+    require(reseeded.count==2,"Reacquisition fixture did not establish the old ROI");
+    Result reverified;reverified.meta=delayed.meta;
+    dedicated.process(shifted.frame->gray,reverified,&shifted,false,true,true);
+    require(reverified.count==1&&reverified.scan==Roi&&reverified.reason==BackgroundHint,
+        "Reacquisition did not verify a shifted tag when the old ROI tracked the same ID");
     Vision stale(cfg);
     Result expired;expired.meta.id=120;expired.meta.decoded_ns=1900000000ULL;
     stale.process(moved,expired,&hint,false,true);

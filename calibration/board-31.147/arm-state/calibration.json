@@ -1,0 +1,120 @@
+{
+  "schema_version": 1,
+  "ticks_per_turn": 4096,
+  "joints": {
+    "shoulder_pan": {
+      "id": 1,
+      "servo": {
+        "model": 777,
+        "mode": 0,
+        "offset_register": 2328,
+        "min_ticks": 754,
+        "max_ticks": 3460
+      },
+      "left": {
+        "ticks": 813,
+        "normalized": 0
+      },
+      "right": {
+        "ticks": 3290,
+        "normalized": 1
+      },
+      "calibrated_at": "2026-12-04T02:35:34+00:00"
+    },
+    "shoulder_lift": {
+      "id": 2,
+      "servo": {
+        "model": 777,
+        "mode": 0,
+        "offset_register": 3299,
+        "min_ticks": 814,
+        "max_ticks": 3196
+      },
+      "left": {
+        "ticks": 2992,
+        "normalized": 0
+      },
+      "right": {
+        "ticks": 995,
+        "normalized": 1
+      },
+      "calibrated_at": "2026-12-07T02:19:30+00:00"
+    },
+    "elbow_flex": {
+      "id": 3,
+      "servo": {
+        "model": 777,
+        "mode": 0,
+        "offset_register": 1931,
+        "min_ticks": 919,
+        "max_ticks": 3115
+      },
+      "left": {
+        "ticks": 3101,
+        "normalized": 0
+      },
+      "right": {
+        "ticks": 1092,
+        "normalized": 1
+      },
+      "calibrated_at": "2026-12-07T02:20:26+00:00"
+    },
+    "wrist_flex": {
+      "id": 4,
+      "servo": {
+        "model": 777,
+        "mode": 0,
+        "offset_register": 1852,
+        "min_ticks": 809,
+        "max_ticks": 3144
+      },
+      "left": {
+        "ticks": 2961,
+        "normalized": 0
+      },
+      "right": {
+        "ticks": 1019,
+        "normalized": 1
+      },
+      "calibrated_at": "2026-12-04T02:42:58+00:00"
+    },
+    "wrist_roll": {
+      "id": 5,
+      "servo": {
+        "model": 777,
+        "mode": 0,
+        "offset_register": 3878,
+        "min_ticks": 0,
+        "max_ticks": 4095
+      },
+      "left": {
+        "ticks": 2990,
+        "normalized": 0
+      },
+      "right": {
+        "ticks": 1179,
+        "normalized": 1
+      },
+      "calibrated_at": "2026-12-04T02:43:23+00:00"
+    },
+    "gripper": {
+      "id": 6,
+      "servo": {
+        "model": 777,
+        "mode": 0,
+        "offset_register": 1638,
+        "min_ticks": 1458,
+        "max_ticks": 2852
+      },
+      "left": {
+        "ticks": 1563,
+        "normalized": 0
+      },
+      "right": {
+        "ticks": 2620,
+        "normalized": 1
+      },
+      "calibrated_at": "2026-12-10T07:03:31+00:00"
+    }
+  }
+}

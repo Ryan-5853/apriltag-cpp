@@ -1,0 +1,294 @@
+{
+  "version": 3,
+  "reference": {
+    "origin": {
+      "position": [
+        1492.3475165570017,
+        -2094.572313036804,
+        468.28060806086665
+      ],
+      "quaternion": [
+        -0.04310891703519313,
+        0.048115699774513264,
+        0.7133104453785762,
+        0.6978643917130886
+      ],
+      "timestamp_us": 1796694674202629,
+      "ticks": [
+        1034,
+        3057,
+        2007
+      ],
+      "fixed_ticks": [
+        1023,
+        2037,
+        2529
+      ],
+      "signature": [
+        {
+          "id": 1,
+          "servo": {
+            "model": 777,
+            "mode": 0,
+            "offset_register": 2328,
+            "min_ticks": 754,
+            "max_ticks": 3460
+          },
+          "left": {
+            "ticks": 813,
+            "normalized": 0
+          },
+          "right": {
+            "ticks": 3290,
+            "normalized": 1
+          },
+          "calibrated_at": "2026-12-04T02:35:34+00:00"
+        },
+        {
+          "id": 2,
+          "servo": {
+            "model": 777,
+            "mode": 0,
+            "offset_register": 3299,
+            "min_ticks": 814,
+            "max_ticks": 3196
+          },
+          "left": {
+            "ticks": 2992,
+            "normalized": 0
+          },
+          "right": {
+            "ticks": 995,
+            "normalized": 1
+          },
+          "calibrated_at": "2026-12-07T02:19:30+00:00"
+        },
+        {
+          "id": 3,
+          "servo": {
+            "model": 777,
+            "mode": 0,
+            "offset_register": 1931,
+            "min_ticks": 919,
+            "max_ticks": 3115
+          },
+          "left": {
+            "ticks": 3101,
+            "normalized": 0
+          },
+          "right": {
+            "ticks": 1092,
+            "normalized": 1
+          },
+          "calibrated_at": "2026-12-07T02:20:26+00:00"
+        },
+        {
+          "id": 4,
+          "servo": {
+            "model": 777,
+            "mode": 0,
+            "offset_register": 1852,
+            "min_ticks": 809,
+            "max_ticks": 3144
+          },
+          "left": {
+            "ticks": 2961,
+            "normalized": 0
+          },
+          "right": {
+            "ticks": 1019,
+            "normalized": 1
+          },
+          "calibrated_at": "2026-12-04T02:42:58+00:00"
+        },
+        {
+          "id": 5,
+          "servo": {
+            "model": 777,
+            "mode": 0,
+            "offset_register": 3878,
+            "min_ticks": 0,
+            "max_ticks": 4095
+          },
+          "left": {
+            "ticks": 2990,
+            "normalized": 0
+          },
+          "right": {
+            "ticks": 1179,
+            "normalized": 1
+          },
+          "calibrated_at": "2026-12-04T02:43:23+00:00"
+        },
+        {
+          "id": 6,
+          "servo": {
+            "model": 777,
+            "mode": 0,
+            "offset_register": 1638,
+            "min_ticks": 1458,
+            "max_ticks": 2852
+          },
+          "left": {
+            "ticks": 1604,
+            "normalized": 0
+          },
+          "right": {
+            "ticks": 2600,
+            "normalized": 1
+          },
+          "calibrated_at": "2026-12-04T02:43:52+00:00"
+        }
+      ]
+    },
+    "coordinate_frame": "mocap_world"
+  },
+  "plane": {
+    "normal": [
+      0.9986925377033019,
+      -0.04195798693051721,
+      0.029201754544507404
+    ],
+    "offset_mm": 2.726999447411574,
+    "origin_xyz_mm": [
+      2.7234339984509672,
+      -0.11441940717402248,
+      0.07963316850632012
+    ],
+    "u_axis": [
+      0.0419758880587941,
+      0.9991186239990102,
+      -0.0
+    ],
+    "v_axis": [
+      -0.02917601681886508,
+      0.0012257695798806247,
+      0.9995735378307703
+    ],
+    "rms_mm": 0.8727073552277009,
+    "max_abs_mm": 2.5574658176373934
+  },
+  "reference_uv_mm": [
+    -79.00746059813804,
+    76.43579611606667
+  ],
+  "pivot_xy_mm": [
+    11.39441368592102,
+    198.23199702606732
+  ],
+  "settings": {
+    "range": [
+      0,
+      0.25
+    ],
+    "count": 7,
+    "points_per_slice": 5
+  },
+  "slices": [
+    {
+      "command_ticks": 813,
+      "feedback_ticks": 818.0,
+      "rms_mm": 1.3691997619733882,
+      "samples": 5,
+      "angle_deg": 18.589867009487918,
+      "normal_xy": [
+        -0.9603709785906092,
+        -0.27872492439843904
+      ],
+      "plane_offset_mm": -57.999484462328745,
+      "along_mm": -274.7606717123738,
+      "offset_mm": 8.195578144127651,
+      "height_mm": 86.25432702178993
+    },
+    {
+      "command_ticks": 916,
+      "feedback_ticks": 911.0,
+      "rms_mm": 1.2132080265937668,
+      "samples": 5,
+      "angle_deg": 10.84095125465534,
+      "normal_xy": [
+        -0.9891823911227404,
+        -0.14669082143303205
+      ],
+      "plane_offset_mm": -29.15822919463738,
+      "along_mm": -273.2811674288322,
+      "offset_mm": 11.191738658707834,
+      "height_mm": 90.62332370348895
+    },
+    {
+      "command_ticks": 1019,
+      "feedback_ticks": 1014.0,
+      "rms_mm": 1.6509087790442574,
+      "samples": 5,
+      "angle_deg": -0.770667224142395,
+      "normal_xy": [
+        -0.9984636574540423,
+        0.05541051112827568
+      ],
+      "plane_offset_mm": -5.587909311680337,
+      "along_mm": -273.7821768247357,
+      "offset_mm": -5.195137625484456,
+      "height_mm": 87.18506021771923
+    },
+    {
+      "command_ticks": 1122,
+      "feedback_ticks": 1118.0,
+      "rms_mm": 2.298403676112562,
+      "samples": 5,
+      "angle_deg": -8.588108196288973,
+      "normal_xy": [
+        -0.9816476379834838,
+        0.19070373578261968
+      ],
+      "plane_offset_mm": 28.234936449452398,
+      "along_mm": -273.6938029522374,
+      "offset_mm": 1.616653345923261,
+      "height_mm": 90.69670519295639
+    },
+    {
+      "command_ticks": 1226,
+      "feedback_ticks": 1221.0,
+      "rms_mm": 0.9972201199567338,
+      "samples": 5,
+      "angle_deg": -15.626784805276447,
+      "normal_xy": [
+        -0.9508809014184291,
+        0.30955695973063757
+      ],
+      "plane_offset_mm": 60.88299784477654,
+      "along_mm": -274.0456343443898,
+      "offset_mm": 10.35363388085743,
+      "height_mm": 84.84731882816955
+    },
+    {
+      "command_ticks": 1329,
+      "feedback_ticks": 1325.0,
+      "rms_mm": 1.8252132426155787,
+      "samples": 5,
+      "angle_deg": -26.40043858849112,
+      "normal_xy": [
+        -0.8762546564486523,
+        0.4818482925694084
+      ],
+      "plane_offset_mm": 89.00465801483382,
+      "along_mm": -274.0731625537609,
+      "offset_mm": 3.471316764989794,
+      "height_mm": 87.51547957014998
+    },
+    {
+      "command_ticks": 1432,
+      "feedback_ticks": 1427.0,
+      "rms_mm": 1.011349074069119,
+      "samples": 5,
+      "angle_deg": -34.4406222432793,
+      "normal_xy": [
+        -0.8002463103209185,
+        0.5996714457248703
+      ],
+      "plane_offset_mm": 118.7655613513762,
+      "along_mm": -275.9336598096974,
+      "offset_mm": 9.009830616254703,
+      "height_mm": 81.79951684518062
+    }
+  ]
+}
