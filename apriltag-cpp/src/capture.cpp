@@ -36,11 +36,9 @@ void Capture::configureExposure(const Config& cfg){
         setControl(V4L2_CID_EXPOSURE_AUTO,call(fd_,VIDIOC_QUERYMENU,&menu)==0?V4L2_EXPOSURE_APERTURE_PRIORITY:V4L2_EXPOSURE_AUTO);
     }else if(cfg.exposure_mode=="manual"){
         setControl(V4L2_CID_EXPOSURE_AUTO,V4L2_EXPOSURE_MANUAL);
-        // V4L2 expresses EXPOSURE_ABSOLUTE in 100 us units. Round down so a
-        // sub-100 us request is not silently increased to a full 100 us step.
-        setControl(V4L2_CID_EXPOSURE_ABSOLUTE,int32_t(std::floor(cfg.exposure_us/100.)));
+        setControl(V4L2_CID_EXPOSURE_ABSOLUTE,int32_t(std::llround(cfg.exposure_ms*10)));
     }
-    controls_=readControls();controls_["requested_mode"]=cfg.exposure_mode;controls_["requested_exposure_us"]=cfg.exposure_us;
+    controls_=readControls();controls_["requested_mode"]=cfg.exposure_mode;controls_["requested_exposure_ms"]=cfg.exposure_ms;
 }
 Capture::Capture(const Config& cfg){try{
     fd_=open(("/dev/video"+std::to_string(cfg.camera)).c_str(),O_RDWR|O_NONBLOCK|O_CLOEXEC);check(fd_,"open camera");

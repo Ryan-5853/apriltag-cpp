@@ -48,5 +48,3 @@ add_test(NAME arm-packet COMMAND aptag-arm-tests)
 install(TARGETS apriltag-cpp RUNTIME DESTINATION bin)
 install(DIRECTORY web/ DESTINATION share/apriltag-cpp/web)
 install(FILES arm/workflow.py DESTINATION share/apriltag-cpp/arm)
-install(DIRECTORY arm/calibration/ DESTINATION share/apriltag-cpp/arm/calibration
-        PATTERN "__pycache__" EXCLUDE)

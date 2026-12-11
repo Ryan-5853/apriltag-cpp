@@ -6,9 +6,9 @@ const configuration = (() => {
     'camera_index', 'width', 'height', 'fps', 'fx', 'fy', 'cx', 'cy',
     'quad_decimate', 'detector_threads', 'detection_workers', 'detection_timeout_ms',
     'jpeg_quality', 'preview_fps', 'preview_overlay_timeout_ms', 'roi_full_scan_interval',
-    'roi_margin_scale', 'exposure_us', 'highlight_compensation'
+    'roi_margin_scale', 'exposure_ms'
   ];
-  const toggles = ['calibrated', 'roi_enabled', 'background_discovery', 'highlight_mode'];
+  const toggles = ['calibrated', 'roi_enabled', 'background_discovery'];
   const choices = ['capture_format', 'exposure_mode', 'exposure_dynamic_framerate'];
   const calibrationFields = ['width', 'height', 'fx', 'fy', 'cx', 'cy', 'distortion'];
 

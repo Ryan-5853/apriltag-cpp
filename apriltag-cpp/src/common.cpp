@@ -18,26 +18,6 @@
 namespace apt {
 uint64_t nowNs(){timespec t{};clock_gettime(CLOCK_MONOTONIC,&t);return uint64_t(t.tv_sec)*1000000000ULL+t.tv_nsec;}
 double wallSeconds(){timespec t{};clock_gettime(CLOCK_REALTIME,&t);return t.tv_sec+t.tv_nsec/1e9;}
-void compensateHighlights(const cv::Mat& source,cv::Mat& destination,double strength){
-    if(source.empty()||source.type()!=CV_8UC1)throw std::runtime_error("Highlight compensation requires grayscale input");
-    const double amount=std::clamp(strength,0.,100.)/100.;
-    if(amount==0){source.copyTo(destination);return;}
-    cv::Mat illumination_small,illumination,illumination_float,gain,full_gain;
-    cv::Mat ones,source_float;
-    cv::resize(source,illumination_small,cv::Size((source.cols+7)/8,(source.rows+7)/8),0,0,cv::INTER_AREA);
-    const double sigma=std::max(1.,std::min(illumination_small.cols,illumination_small.rows)/12.);
-    cv::GaussianBlur(illumination_small,illumination,cv::Size(),sigma,sigma);
-    illumination.convertTo(illumination_float,CV_32F);
-    illumination_float+=16.f;
-    cv::divide(128.,illumination_float,gain);
-    cv::min(gain,4.,gain);
-    ones=cv::Mat(gain.size(),CV_32FC1,cv::Scalar(1));
-    cv::addWeighted(gain,amount,ones,1.-amount,0.,gain);
-    cv::resize(gain,full_gain,source.size(),0,0,cv::INTER_LINEAR);
-    source.convertTo(source_float,CV_32F);
-    cv::multiply(source_float,full_gain,source_float);
-    source_float.convertTo(destination,CV_8U);
-}
 std::string isoTime(){std::time_t t=std::time(nullptr);std::tm out{};gmtime_r(&t,&out);char b[40];std::strftime(b,sizeof(b),"%Y-%m-%dT%H:%M:%SZ",&out);return b;}
 std::string readFile(const std::string& p){std::ifstream f(p);if(!f)throw std::runtime_error("Cannot read "+p);return {std::istreambuf_iterator<char>(f),{}};}
 void atomicWrite(const std::string& p,const std::string& data){std::ofstream f(p+".tmp",std::ios::binary);f<<data;f.close();if(!f)throw std::runtime_error("Cannot write "+p);std::filesystem::rename(p+".tmp",p);}
@@ -63,19 +43,13 @@ Config::Config(json in){
        {"distortion",{0.,0.,0.,0.,0.}},{"bind_cores",true},{"realtime_scheduling",false},
        {"capture_cpu",2},{"detect_cpu",3},{"publish_cpu",7},{"preview_cpu",1},{"control_cpu",7},{"worker_cpus",{4,5,6}},{"web_cpus",{0,1}},
        {"roi_margin_scale",1.0},{"background_discovery",false},{"discovery_cpu",1},{"discovery_worker_cpus",json::array()},
-       {"exposure_mode","manual"},{"exposure_us",1000.0},{"exposure_ms",1.0},{"exposure_dynamic_framerate","off"},
-       {"highlight_mode",false},{"highlight_compensation",35.0},
+       {"exposure_mode","manual"},{"exposure_ms",1.0},{"exposure_dynamic_framerate","off"},
        {"detection_workers",2},{"detection_timeout_ms",30.0},{"preview_overlay_timeout_ms",100.0}};
     j["landing"]=landingDefaults();
     j["arm"]=armDefaults();
     if(!in.is_object())throw std::runtime_error("Configuration must be an object");
     for(auto it=in.begin();it!=in.end();++it)if(!j.contains(it.key()))throw std::runtime_error("Unknown configuration key: "+it.key());
     j.merge_patch(in);
-    // Accept existing millisecond configurations while exposing one canonical
-    // microsecond field to the UI and status API.
-    if(in.contains("exposure_us"))j["exposure_us"]=in.at("exposure_us");
-    else if(in.contains("exposure_ms"))j["exposure_us"]=in.at("exposure_ms").get<double>()*1000.;
-    j.erase("exposure_ms");
     // Migration from the earlier velocity-output prototype: do not carry its
     // estimator acknowledgement into the new attitude/thrust confirmations.
     if(j.at("landing").is_object()){
@@ -95,11 +69,10 @@ Config::Config(json in){
     preview_overlay_timeout_ms=number(j,"preview_overlay_timeout_ms",10,1000);
     preview_fps=integer(j,"preview_fps",1,30);full_interval=integer(j,"roi_full_scan_interval",1,30);
     roi_margin_scale=number(j,"roi_margin_scale",1,4);
-    for(const char* k:{"calibrated","roi_enabled","bind_cores","realtime_scheduling","background_discovery","highlight_mode"})if(!j[k].is_boolean())throw std::runtime_error(std::string(k)+" must be boolean");
+    for(const char* k:{"calibrated","roi_enabled","bind_cores","realtime_scheduling","background_discovery"})if(!j[k].is_boolean())throw std::runtime_error(std::string(k)+" must be boolean");
     calibrated=j["calibrated"];roi=j["roi_enabled"];bind=j["bind_cores"];realtime=j["realtime_scheduling"];
     background=j["background_discovery"];
-    highlight=j["highlight_mode"];highlight_compensation=number(j,"highlight_compensation",0,100);
-    exposure_mode=j["exposure_mode"].get<std::string>();exposure_dynamic=j["exposure_dynamic_framerate"].get<std::string>();exposure_us=number(j,"exposure_us",1,500000);
+    exposure_mode=j["exposure_mode"].get<std::string>();exposure_dynamic=j["exposure_dynamic_framerate"].get<std::string>();exposure_ms=number(j,"exposure_ms",.1,500);
     if(exposure_mode!="keep"&&exposure_mode!="auto"&&exposure_mode!="manual")throw std::runtime_error("exposure_mode must be keep, auto or manual");
     if(exposure_dynamic!="keep"&&exposure_dynamic!="on"&&exposure_dynamic!="off")throw std::runtime_error("exposure_dynamic_framerate must be keep, on or off");
     tag_mm=number(j,"tag_size_m",.001,10)*1000;fx=number(j,"fx",.001,100000);fy=number(j,"fy",.001,100000);

@@ -30,18 +30,11 @@ int main(){try{
     bool rejected=false;try{Config bad(json{{"detector_threads",8}});}catch(...){rejected=true;}require(rejected,"Invalid worker count accepted");
     rejected=false;try{Config bad(json{{"fx",0}});}catch(...){rejected=true;}require(rejected,"Invalid camera model accepted");
     rejected=false;try{Config bad(json{{"exposure_mode","invalid"}});}catch(...){rejected=true;}require(rejected,"Invalid exposure mode accepted");
-    require(Config(json{{"exposure_us",50}}).exposure_us==50,"Sub-100 us exposure was rejected");
-    require(Config(json{{"exposure_ms",.05}}).exposure_us==50,"Legacy millisecond exposure was not migrated");
-    rejected=false;try{Config bad(json{{"highlight_compensation",101}});}catch(...){rejected=true;}require(rejected,"Out-of-range highlight compensation accepted");
     require(Config().roi_margin_scale==1,"Legacy ROI margin changed");
     for(double value:{0.5,4.1}){
         rejected=false;try{Config bad(json{{"roi_margin_scale",value}});}catch(...){rejected=true;}
         require(rejected,"Out-of-range ROI margin accepted");
     }
-    cv::Mat tones(64,128,CV_8UC1,cv::Scalar(30));tones(cv::Rect(64,0,64,64)).setTo(220);cv::Mat unchanged,compensated;
-    compensateHighlights(tones,unchanged,0);require(cv::norm(tones,unchanged,cv::NORM_INF)==0,"Zero highlight compensation changed the image");
-    compensateHighlights(tones,compensated,35);require(compensated.at<uint8_t>(32,16)>tones.at<uint8_t>(32,16),"Highlight compensation did not lift dark pixels");
-    require(compensated.at<uint8_t>(32,112)<tones.at<uint8_t>(32,112),"Highlight compensation did not suppress highlights");
     const cv::Vec3d camera_board(120,-80,800),camera_tag(120,80,-800);
     for(const auto& rotation_vector:std::array<cv::Vec3d,4>{{{0,0,0},{.2,.1,0},{-.3,.15,.8},{.1,.2,2.8}}}){
         Tag simulated;simulated.has_pose=true;simulated.approximate=false;simulated.rvec=rotation_vector;cv::Rodrigues(rotation_vector,simulated.rotation);simulated.translation=-(simulated.rotation*camera_tag);
@@ -53,8 +46,6 @@ int main(){try{
     }
     Config cfg({{"bind_cores",false},{"width",1280},{"height",720},{"calibrated",true},{"fx",800.},{"fy",800.},{"cx",640.},{"cy",360.},{"tag_size_m",.21},{"roi_full_scan_interval",30}});
     Vision vision(cfg);Result r;vision.process(scene(),r);require(r.count==1&&r.tags[0].id==0,"Synthetic AprilTag was not detected");
-    cv::Mat compensated_scene;compensateHighlights(scene(),compensated_scene,35);Vision compensated_vision(cfg);Result compensated_result;compensated_vision.process(compensated_scene,compensated_result);
-    require(compensated_result.count==1&&compensated_result.tags[0].has_pose,"Tag detection failed on compensated image");
     require(r.tags[0].has_pose,"Pose unavailable");require(std::abs(r.tags[0].translation[2]-800.*210/180)<12,"Pose is not in millimetres");
     auto pose=poseJson(r.tags[0]);require(pose["unit"]=="mm"&&std::abs(pose["z"].get<double>()/1000-pose["z_m"].get<double>())<1e-9,"Coordinate schema units wrong");
     r=Result{};vision.process(scene(556),r);require(r.scan==Roi&&r.count==1,"Tracking did not use ROI");

@@ -180,13 +180,10 @@
             <label>采集高度 / px<input name="height" type="number" min="120" max="2160" required></label>
             <label>目标帧率 / FPS<input name="fps" type="number" min="1" max="400" required></label>
             <label>曝光模式<select name="exposure_mode"><option value="keep">保持相机设置</option><option value="auto">自动曝光</option><option value="manual">手动曝光</option></select></label>
-            <label>手动曝光 / μs<input name="exposure_us" type="number" min="1" max="500000" step="1" required></label>
+            <label>手动曝光 / ms<input name="exposure_ms" type="number" min="0.1" max="500" step="0.1" required></label>
             <label>自动曝光动态帧率<select name="exposure_dynamic_framerate"><option value="keep">保持相机设置</option><option value="off">关闭，优先固定帧率</option><option value="on">允许自动改变帧率</option></select></label>
           </div>
-          <p class="hint">曝光按相机的 100 μs 控制步进向下取整；本板卡摄像头支持 0 档，因此可输入低于 100 μs 的值。传感器实际积分时间受设备能力限制。</p>
-          <label class="check"><input name="highlight_mode" type="checkbox">强光检测模式</label>
-          <label>高光压制补偿强度 / %<input name="highlight_compensation" type="number" min="0" max="100" step="1" required></label>
-          <p class="hint">先用手动曝光压低局部灯光或太阳高光，再启用此模式。Tag 检测使用处理图，预览会并排显示原始图与处理图。</p>
+          <p class="hint">高帧率与短曝光需要足够照明，实际帧率见运行总览。</p>
         </section>
         <section class="panel">
           <div class="sectionhead"><h2>标定与标签尺寸</h2></div>

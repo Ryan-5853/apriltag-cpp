@@ -158,7 +158,6 @@ function updatePreview() {
   } else if (!enabled && feed.hasAttribute('src')) {
     feed.removeAttribute('src');
     previewImageReady = previewFailed = false;
-    video.style.aspectRatio = '';
   }
   feed.hidden = !enabled || !previewImageReady;
   video.classList.toggle('is-idle', !enabled || previewFailed);
@@ -171,7 +170,6 @@ function updatePreview() {
 feed.addEventListener('load', () => {
   if (!feed.hasAttribute('src') || !feed.naturalWidth || previewImageReady) return;
   previewImageReady = true;
-  video.style.aspectRatio = `${feed.naturalWidth} / ${feed.naturalHeight}`;
   updatePreview();
 });
 feed.addEventListener('error', () => {
@@ -209,7 +207,7 @@ async function poll() {
     const parallelStats=$('parallelStats'); if(parallelStats) parallelStats.textContent = `并行 ${pipeline.workers ?? s.config?.detection_workers ?? '—'} 路 · 内部 ${s.runtime?.lane_threads?.join('+') ?? '—'} 线程 · 截止 ${pipeline.timeout_ms ?? s.config?.detection_timeout_ms ?? '—'} ms · 已发布 ${pipeline.published ?? 0} · 超时丢弃 ${(pipeline.expired_jobs ?? 0)+(pipeline.expired_pending ?? 0)+(pipeline.expired_before_publish ?? 0)} · 等待帧覆盖 ${pipeline.pending_replaced ?? 0} · 迟到结果 ${pipeline.late_results ?? 0} · 发布越限 ${pipeline.publication_deadline_overruns ?? 0}`;
     previewIndicator(s);
     const timing=s.capture_timing || {}, controls=s.camera_controls || {};
-    const exposure=controls.exposure_value_is_manual ? `${controls.requested_exposure_us ?? controls.exposure_absolute_100us * 100} μs（请求；V4L2 档位 ${controls.exposure_absolute_100us} × 100 μs）` : '自动/保持（自动曝光实际值未测量）';
+    const exposure=controls.exposure_value_is_manual ? `${controls.exposure_absolute_100us/10} ms（手动）` : '自动/保持（自动曝光实际值未测量）';
     $('captureTiming').textContent = `驱动时间戳→取到压缩帧 ${ms(timing.driver_to_dequeue_ms)} ms · 解码 ${ms(timing.decode_ms)} ms · 到达间隔 ${ms(timing.arrival_interval_ms)} ms · 图像 ${((timing.encoded_bytes || 0)/1024).toFixed(1)} KiB · 曝光 ${exposure} · 动态帧率 ${controls.dynamic_framerate == null ? '不可用' : controls.dynamic_framerate ? '允许' : '关闭'}（控制值为启动时读取）`;
   } catch (e) {
     systemLog.error('status', e.message);

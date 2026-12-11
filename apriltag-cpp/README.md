@@ -6,9 +6,7 @@ Linux / C++17。主服务支持 USB V4L2 相机、tag36h11、带畸变的 IPPE_S
 
 当前机腹标签场景采用相机仰视、画面上为北的视觉 NED / 机体 FRD 姿态：预览单独绘制黄色机头箭头与实测 Roll/Pitch/Yaw，机头为 Tag 红绿正轴夹角平分线反向。相机位置表使用飞机 FRD，正常下方相机的 D 为正。安装关系、符号、API 和测量限制见 [机腹标签与仰视 FRD 姿态](deploy/aircraft-frd.md)。旧版水平目标板坐标及曝光对照保留在 [历史相机位置与采集延迟诊断](deploy/camera-position-and-capture.md)，其印刷面朝上的假设不用于当前机腹安装。
 
-示例配置请求 640×480、YUYV（配置值 `YUY2`）、400 FPS 和 1000 μs 手动曝光，网页预览上限为 15 FPS。采集线程使用 8 个 V4L2 缓冲并排空旧帧，优先处理最新图像。示例内参用于估算。31.147 板卡现有服务请求 1280×720、YUY2、120 FPS，配置中启用了相机标定，手动曝光值为 5 ms。相机内参的导入路径和适用条件见 [标定归档](../calibration/README.md)。
-
-当前源码使用 `exposure_us`，加载旧 `exposure_ms` 时会换算为微秒。驱动的曝光档位通常以 100 μs 为单位，界面区分请求值和档位。启用「强光检测模式」后，Tag 检测使用补偿图，预览并排显示原图和补偿图。补偿强度默认 35%，配置项为 `highlight_mode` 和 `highlight_compensation`，模式默认关闭。
+示例配置请求 640×480、YUYV（配置值 `YUY2`）、400 FPS 和 1 ms 手动曝光，网页预览上限为 15 FPS。采集线程使用 8 个 V4L2 缓冲并排空旧帧，优先处理最新图像。示例内参用于估算。31.147 板卡现有服务请求 1280×720、YUY2、120 FPS，配置中启用了相机标定，手动曝光值为 5 ms。手动曝光字段为 `exposure_ms`。内参的导入路径和适用条件见 [标定归档](../calibration/README.md)。
 
 相机中心 300 mm 的保守 Offboard 初值、0.30 悬停推力、无磁力计视觉航向桥接与只构造帧的工具，见 [相机中心控制](deploy/camera-center-offboard.md)。
 
@@ -138,6 +136,16 @@ curl -N http://192.168.31.147:5001/api/detections/stream
 
 ### 机械臂标定
 
+在新板卡完成主程序安装后，可另行安装按需启动的标定服务。标定工作台使用独立的 Python 虚拟环境。
+
+```sh
+sudo apt-get install python3-venv
+sudo /usr/bin/python3 -m venv /opt/apriltag-cpp/arm/calibration-venv
+sudo /opt/apriltag-cpp/arm/calibration-venv/bin/pip install --only-binary=:all: -r /opt/apriltag-cpp/arm/calibration/requirements.txt
+sudo install -m 644 /opt/apriltag-cpp/deploy/aptag-arm-calibration.service /etc/systemd/system/aptag-arm-calibration.service
+sudo systemctl daemon-reload
+```
+
 打开 aptag WebUI 的「机械臂标定」栏目并点击「启动标定服务」。标定工作台沿用 SO-ARM101 的实例、六轴关节、平面标定、yaw 切片和视觉对齐页面。完成后点击「停止标定服务」，释放串口并关闭标定后端和页面。aptag 启动时标定服务处于停止状态，标定与运行总览中的机械臂追踪互斥。
 
 在工作台的「动捕设置」填写完整 SSE 地址（例如 `http://主机:8080/api/v1/stream`）、机械臂刚体名称，以及需要动捕跟踪时的目标刚体名称。名称对应每条 SSE 消息的 `poses` 下的键。机械臂位姿沿用毫米位置和 XYZW 四元数。视觉标定读取板卡本机的 `/api/detections/stream`。
@@ -165,5 +173,5 @@ curl -N http://192.168.31.147:5001/api/detections/stream
 | `src/capture.cpp`、`src/vision.cpp`、`src/engine.cpp` | 相机采集、搜索、位姿和检测流水线 |
 | `src/ipc.cpp`、`src/web.cpp`、`web/` | 共享内存、采样统计、HTTP、SSE 和 Web UI |
 | `src/arm_control.cpp`、`src/arm_lookup.cpp`、`arm/` | 机械臂控制、反向查表和标定工作台 |
-| `tests/`、`arm/calibration/tests/` | C++ 与 Python 回归测试 |
+| `tests/` | C++ 回归测试 |
 | `deploy/`、`scripts/` | systemd 服务、板端构建、安装、锁频和回退 |

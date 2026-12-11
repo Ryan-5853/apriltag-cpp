@@ -9,7 +9,6 @@
 #include "preview_selection.hpp"
 #include <linux/videodev2.h>
 #include <opencv2/imgcodecs.hpp>
-#include <opencv2/imgproc.hpp>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/resource.h>
@@ -103,7 +102,6 @@ class Engine {
                 for(int y=0;y<capture_->height();++y){auto* dst=slot->gray.ptr<uint8_t>(y);const auto* src=bytes+y*capture_->stride();for(int x=0;x<capture_->width();++x)dst[x]=src[x*2];}}
             capture_->requeue();
             if(slot->gray.empty())throw std::runtime_error("Camera image decode failed");
-            if(cfg_.highlight)compensateHighlights(slot->gray,slot->processed,cfg_.highlight_compensation);
             meta.decoded_ns=nowNs();meta.id=++id;meta.wall=wallSeconds();meta.decode_ms=(meta.decoded_ns-decode)/1e6;meta.capture_ms=meta.wait_ms+meta.decode_ms;
             slot->meta=meta;Sample s=sampleFor(meta);s.values[CaptureMs]=meta.capture_ms;s.values[CaptureWaitMs]=meta.wait_ms;s.values[DecodeMs]=meta.decode_ms;
             if(meta.monotonic&&meta.driver_ns&&meta.decoded_ns>=meta.driver_ns)s.values[DriverDecodeMs]=(meta.decoded_ns-meta.driver_ns)/1e6;
@@ -133,8 +131,7 @@ class Engine {
                 usable=usable&&hints->count&&hints->meta.id>=recovery_since&&hint_sequence!=last_recovery_hint;
                 if(usable)last_recovery_hint=hint_sequence;
             }
-            const cv::Mat& detection=r->frame->processed.empty()?r->frame->gray:r->frame->processed;
-            visions_[lane]->process(detection,*r,usable?hints.get():nullptr,!discovery_,bool(discovery_),recovery_since!=0);
+            visions_[lane]->process(r->frame->gray,*r,usable?hints.get():nullptr,!discovery_,bool(discovery_),recovery_since!=0);
             r->ready_ns=nowNs();
             if(discovery_&&(!recovery_since||r->count))observeRoi(*r);
             // Preview annotation has its own lifetime, independent of whether
@@ -159,8 +156,7 @@ class Engine {
         while(!stop_){auto frame=discovery_frames_.take(sequence,stop_);if(!frame)continue;
             auto r=discovery_pool_.acquire();if(!r)continue;
             *r=Result{};r->meta=frame->meta;r->frame=std::move(frame);uint64_t start=nowNs();
-            const cv::Mat& detection=r->frame->processed.empty()?r->frame->gray:r->frame->processed;
-            discovery_->discover(detection,*r);r->ready_ns=nowNs();discovery_ms_=r->detector_ms;discovery_id_=r->meta.id;
+            discovery_->discover(r->frame->gray,*r);r->ready_ns=nowNs();discovery_ms_=r->detector_ms;discovery_id_=r->meta.id;
             Sample s=sampleFor(r->meta);s.values[DiscoveryMs]=r->detector_ms;s.tags=int(r->count);profiler_.record(DiscoveryStream,s,start);
             discoveries_.put(std::move(r));
         }
@@ -238,25 +234,7 @@ class Engine {
             auto frame=preview_frames_.take(sequence,stop_);if(!frame)continue;
             uint64_t selected_at=nowNs();
             auto selection=selectPreview(frame,previews_.peek(result_sequence),last_frame,selected_at,cfg_.preview_overlay_timeout_ms);if(!selection.frame)continue;
-            uint64_t start=nowNs();cv::Mat image;
-            if(cfg_.highlight){
-                cv::Mat processed;
-                if(selection.frame->processed.empty())compensateHighlights(selection.frame->gray,processed,cfg_.highlight_compensation);
-                else processed=selection.frame->processed.clone();
-                if(processed.size()!=selection.frame->gray.size())cv::resize(processed,processed,selection.frame->gray.size(),0,0,cv::INTER_LINEAR);
-                if(selection.overlay)drawOverlay(processed,*selection.overlay,cfg_);
-                cv::Mat original=selection.frame->gray.clone();
-                if(original.channels()!=1)cv::cvtColor(original,original,cv::COLOR_BGR2GRAY);
-                if(processed.channels()!=1)cv::cvtColor(processed,processed,cv::COLOR_BGR2GRAY);
-                if(original.depth()!=CV_8U)original.convertTo(original,CV_8U);
-                if(processed.depth()!=CV_8U)processed.convertTo(processed,CV_8U);
-                cv::putText(original,"Original",{12,24},cv::FONT_HERSHEY_SIMPLEX,.65,cv::Scalar(255),2);
-                cv::putText(processed,"Highlight compensation",{12,24},cv::FONT_HERSHEY_SIMPLEX,.65,cv::Scalar(255),2);
-                image.create(original.rows,original.cols+processed.cols,CV_8UC1);
-                original.copyTo(image(cv::Rect(0,0,original.cols,original.rows)));
-                processed.copyTo(image(cv::Rect(original.cols,0,processed.cols,processed.rows)));
-            }else{image=selection.frame->gray.clone();if(selection.overlay)drawOverlay(image,*selection.overlay,cfg_);}
-            uint64_t drawn=nowNs();
+            uint64_t start=nowNs();cv::Mat image=selection.frame->gray.clone();if(selection.overlay)drawOverlay(image,*selection.overlay,cfg_);uint64_t drawn=nowNs();
             if(!cv::imencode(".jpg",image,jpeg,{cv::IMWRITE_JPEG_QUALITY,cfg_.jpeg}))throw std::runtime_error("JPEG encode failed");
             uint64_t done=nowNs();draw_ms_=(drawn-start)/1e6;encode_ms_=(done-drawn)/1e6;publishJpeg(shared_,jpeg);
             last_frame=selection.frame->meta.id;last_preview_frame_=last_frame;++preview_count_;if(selection.overlay)++preview_overlay_count_;
@@ -281,7 +259,7 @@ public:
                 jpeg_decoder_=std::make_unique<JpegDecoder>(capture_->width(),capture_->height());
                 format_["decode_backend"]=jpeg_decoder_->backend();format_["decode_fallback_reason"]=jpeg_decoder_->fallbackReason();
             }else format_["decode_backend"]="direct YUYV luminance";
-            frame_pool_.reset(12+4*cfg_.detection_workers,[this](Frame& f){f.gray.create(capture_->height(),capture_->width(),CV_8UC1);f.gray.setTo(0);if(cfg_.highlight){f.processed.create(capture_->height(),capture_->width(),CV_8UC1);f.processed.setTo(0);}else f.processed.release();});
+            frame_pool_.reset(12+4*cfg_.detection_workers,[this](Frame& f){f.gray.create(capture_->height(),capture_->width(),CV_8UC1);f.gray.setTo(0);});
             auto release_result=[](Result& r){r.frame.reset();};result_pool_.reset(16,{},release_result);discovery_pool_.reset(3,{},release_result);
             pipeline_=std::make_unique<ParallelDetection>(cfg_.detection_workers,cfg_.detection_timeout_ms);
             lane_cpus_.clear();lane_threads_.clear();visions_.clear();std::vector<int> cpus{cfg_.detect_cpu};for(int cpu:cfg_.workers)if(std::find(cpus.begin(),cpus.end(),cpu)==cpus.end())cpus.push_back(cpu);
