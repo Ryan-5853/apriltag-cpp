@@ -5,11 +5,12 @@ import logging
 import math
 import threading
 
+from command_motion import CommandMotion, pitch_deg
 from arm import atomic_json, ends, rebase_range
-from mocap_motion import MocapMotion, aligned_mocap_frame, axis_bounds
+from mocap_motion import alignment, remount, MocapMotion, axis_bounds, check_manual_end, configured_end, verify_end_home
 from pose_table import PoseTable
-from spatial import TRACKER
-from static_motion import MAX_LEVEL_TOLERANCE, StaticMotion, active_level, tilt_degrees
+from spatial import TRACKER, FIXED_TOLERANCE
+from static_motion import MAX_LEVEL_TOLERANCE, active_level, tilt_degrees
 from sts import ServoError, TICKS_PER_TURN
 
 AXES = (2, 3, 4)
@@ -24,6 +25,23 @@ def empty_data(origin=None):
 
 def home_goals(origin):
     return sorted([*zip(AXES, origin['ticks']), *zip(FIXED_AXES, origin['fixed_ticks'])])
+
+
+def home_ticks(data):
+    if not data['origin']:
+        return None
+    return data.get('home_ticks') or [tick for _, tick in home_goals(data['origin'])]
+
+
+def validate_home(ticks, signature, manual_end=False):
+    if not isinstance(ticks, list) or len(ticks) != 6 or any(type(v) is not int for v in ticks):
+        raise ValueError('请输入 ID 1–6 的六个整数原点位置')
+    for axis, value in enumerate(ticks, 1):
+        if manual_end and axis in (5, 6):
+            continue
+        low, high = axis_bounds(signature[axis - 1])
+        if not low <= value <= high:
+            raise ValueError(f'ID {axis} 原点 {value} 超出当前行程 {low}–{high} ticks')
 
 
 def rebase_settings(settings, source, destination):
@@ -78,6 +96,25 @@ def sampling_plan(settings, signature):
 
 
 class StaticSpatial(MocapMotion):
+    end_ticks = None
+
+    def fixed_targets(self):
+        fixed = self.data['origin']['fixed_ticks']
+        return fixed if self.end_ticks is None else [fixed[0], *self.end_ticks]
+
+    def read_ticks(self):
+        ticks = super().read_ticks()
+        if self.end_ticks is not None and self.job not in ("collect", "calibrate", "sparse"):
+            for axis, expected in zip((5, 6), self.end_ticks):
+                if abs(ticks[axis - 1] - expected) > FIXED_TOLERANCE:
+                    raise ValueError(f'末端 ID {axis} 偏离本轮位置 {expected} ticks，请检查后继续')
+        return ticks
+
+    def send_goals(self, goals, signature, scan_limits=None):
+        if self.end_ticks is not None:
+            goals = [(axis, tick) for axis, tick in goals if axis not in (5, 6)]
+        super().send_goals(goals, signature, scan_limits)
+
     def __init__(self, arm, path, *, mocap_url=None):
         self.arm, self.path = arm, path
         self.mocap_url = mocap_url
@@ -111,7 +148,8 @@ class StaticSpatial(MocapMotion):
                 reference = self.data['origin']['signature']
                 settings = rebase_settings(settings, reference, self.arm.normalization(reference))
             return dict(origin=self.data['origin'], mocap_origin=self.data.get('mocap_origin'),
-                        settings=settings, samples=list(self.data['samples']),
+                        home_ticks=home_ticks(self.data), end_home=configured_end(self.data),
+                        settings=settings, samples=list(self.data['samples']), end_ticks=self.data.get('end_ticks'),
                         level=active_level(self.data), coordinate_frame=self.data['coordinate_frame'],
                         total=total, complete=self.data['complete'], job=self.job, progress=self.progress,
                         error=self.error, tracker=self.mocap_source.arm_name if self.mocap_source else TRACKER,
@@ -149,6 +187,7 @@ class StaticSpatial(MocapMotion):
         level = active_level(data)
         if level:
             result['tilt_deg'] = tilt_degrees(frame, level)
+            result['pitch_deg'] = pitch_deg(frame, level)
         return result
 
     def save(self, data):
@@ -187,9 +226,21 @@ class StaticSpatial(MocapMotion):
                     raise ValueError('请先采集当前机械臂的原点')
                 if origin:
                     # The archived signature defines the scan grid and the physical motion envelope.
-                    signature = origin['signature']
-                    if not self.arm.matches_reference(signature):
+                    if not self.arm.matches_reference(origin['signature']):
                         raise ValueError('当前舵机配置与已保存的原点记录不一致')
+                    if action == 'save-home':
+                        ticks = body.get('ticks')
+                        validate_home(ticks, signature)
+                        self.save(dict(self.data, home_ticks=ticks))
+                        self.error, self.progress = None, '已保存关节原点，机械臂未移动'
+                        return
+                    if action == 'home':
+                        ticks = home_ticks(self.data)
+                        if 'ticks' in body and body['ticks'] != ticks:
+                            raise ValueError('关节原点已更改，请刷新后确认目标')
+                        validate_home(ticks, signature, body.get('manual_end') is True)
+                    else:
+                        signature = origin['signature']
                 if action == 'limits':
                     settings = {key: body.get(key) for key in SETTINGS}
                     current = self.arm.normalization(signature)
@@ -217,8 +268,36 @@ class StaticSpatial(MocapMotion):
                     raise ValueError('请先保存初始采样参数并采集水平参考姿态')
                 if action not in ('origin', 'level', 'home', 'collect', 'supplement', 'calibrate', 'sparse'):
                     raise ValueError('未知的静态标定操作')
+                if type(body.get('manual_end', False)) is not bool:
+                    raise ValueError('末端姿态选项无效')
+                end = None
+                saved_end = configured_end(self.data)
+                if saved_end and action in ('origin', 'level', 'collect', 'supplement', 'calibrate', 'sparse'):
+                    if action in ('collect', 'calibrate', 'sparse'):
+                        for axis, tick in zip((5, 6), saved_end):
+                            check_manual_end(self.arm, axis, tick)
+                    else:
+                        verify_end_home(self.arm, saved_end)
+                    end = saved_end
+                elif body.get('manual_end') and action in ('home', 'collect', 'supplement', 'calibrate', 'sparse'):
+                    end = [self.arm.sample(self.arm.joints[i]) for i in (5, 6)]
+                    for i, value in zip((5, 6), end):
+                        check_manual_end(self.arm, i, value)
+                    if action != 'home':
+                        previous = self.data.get('end_ticks')
+                        if previous and self.data['samples']:
+                            if action not in ("collect", "calibrate", "sparse") and any(abs(a - b) > FIXED_TOLERANCE for a, b in zip(previous, end)):
+                                raise ValueError('末端姿态与已存平面采样不符，请恢复原姿态或新建标定实例')
+                            end = previous
+                        else:
+                            self.save(dict(self.data, end_ticks=end))
+                elif not saved_end and action in ('collect', 'supplement', 'calibrate', 'sparse') and self.data.get('end_ticks'):
+                    if self.data['samples']:
+                        raise ValueError('请勾选使用当前末端姿态以继续本轮平面采样')
+                    self.save(dict(self.data, end_ticks=None))
                 if action in ('calibrate', 'sparse') and automatic_settings != self.data.get('automatic_settings'):
                     self.save(dict(self.data, automatic_settings=automatic_settings))
+                self.end_ticks = end
                 self.arm.spatial_busy = True
                 self.session = self.arm.session
             self.job, self.error, self.progress = action, None, ''
@@ -232,7 +311,8 @@ class StaticSpatial(MocapMotion):
             self.cancel.clear()
             self.sent_axes.clear()
             self.last_ticks.clear()
-            threading.Thread(target=self.run, args=(action, signature, patch), daemon=True).start()
+            threading.Thread(target=self.run, args=(action, signature, patch),
+                             kwargs={'marker_changed': body.get('marker_changed') is True}, daemon=True).start()
 
     def report_patch(self, counts):
         with self.lock:
@@ -245,9 +325,11 @@ class StaticSpatial(MocapMotion):
     def start_motion(self, signature, limits, tolerance):
         if not active_level(self.data):
             raise ServoError('请先采集末端的水平参考姿态')
-        self.progress = '固定底座、腕旋转和夹爪，探测腕俯仰方向'
-        motion = StaticMotion(self, signature, limits, tolerance)
-        motion.learn(list(zip(FIXED_AXES, self.data['origin']['fixed_ticks'])))
+        self.progress = '固定底座、腕旋转和夹爪，准备腕俯仰补偿'
+        from types import SimpleNamespace
+        from plane_thresholds import capture_thresholds
+        motion = CommandMotion(self, signature, limits, tolerance, SimpleNamespace(**capture_thresholds(self.data)))
+        motion.learn(list(zip(FIXED_AXES, self.fixed_targets())))
         return motion
 
     def save_sample(self, measured, *, center=None):
@@ -256,6 +338,7 @@ class StaticSpatial(MocapMotion):
         position, rotation = self.relative_measurement(frame, self.data)
         sample = dict(ticks=[ticks[axis - 1] for axis in AXES], position=position.tolist(),
                       quaternion=rotation.as_quat().tolist(), timestamp_us=frame['timestamp_us'])
+        sample['pitch_deg'] = pitch_deg(frame, active_level(self.data))
         centers = self.data['centers'] if center is None else [*self.data['centers'], center]
         self.save(dict(self.data, samples=[*self.data['samples'], sample], centers=centers))
 
@@ -287,13 +370,15 @@ class StaticSpatial(MocapMotion):
         self.save(dict(self.data, complete=True))
         self.progress = '静态平面采样完成'
 
-    def run(self, action, signature, patch=None):
+    def run(self, action, signature, patch=None, *, marker_changed=False):
         previous_stability = self.pose_stability
         previous_gap = self.pose_gap_seconds
-        if action in ('calibrate', 'sparse'):
-            self.pose_stability = dict(position_mm=patch.thresholds.mocap_jitter_mm,
-                                       angle_deg=patch.thresholds.mocap_jitter_deg)
-            self.pose_gap_seconds = patch.thresholds.mocap_gap_seconds
+        if action in ('collect', 'calibrate', 'sparse'):
+            from plane_thresholds import capture_thresholds
+            settings = capture_thresholds(self.data)
+            self.pose_stability = dict(position_mm=settings['mocap_jitter_mm'],
+                                       angle_deg=settings['mocap_jitter_deg'])
+            self.pose_gap_seconds = settings['mocap_gap_seconds']
         try:
             if action == 'origin':
                 origin = self.data['origin']
@@ -310,17 +395,25 @@ class StaticSpatial(MocapMotion):
                     self.save(empty_data(origin))
                     self.progress = '已采集原点及底座 yaw、腕旋转、夹爪位置'
                 else:
-                    self.progress = '正在采集当前动捕位姿'
+                    self.progress = '正在等待新动捕原点稳定'
+                    _, frame = self.stable_pose(size=8, average=True)
                     self.check()
-                    frame = self.frame(self.read_ticks() if self.arm.simulate else None)
-                    self.check()
-                    self.save(dict(self.data, mocap_origin=frame, mocap_level=None))
-                    self.progress = '已重新采集动捕原点，请采集水平参考'
+                    if marker_changed:
+                        self.save(dict(self.data, mocap_origin=frame, mocap_level=None))
+                        self.progress = '已更新刚体安装参考，请重新采集水平参考'
+                    else:
+                        updated = remount(self.data, frame)
+                        self.save(updated)
+                        angle = updated['mocap_origin']['alignment_deg']
+                        note = '已保留水平参考' if active_level(updated) else '请采集水平参考'
+                        self.progress = f'已更新动捕原点，旋转补偿 {angle:.3f}°，{note}'
             elif action == 'level':
                 self.progress = '正在等待水平参考姿态稳定'
                 _, frame = self.stable_pose()
                 self.check()
-                level = dict(quaternion=frame['quaternion'], timestamp_us=frame['timestamp_us'])
+                from scipy.spatial.transform import Rotation
+                attitude = alignment(self.data.get('mocap_origin') or {}) * Rotation.from_quat(frame['quaternion'])
+                level = dict(quaternion=attitude.as_quat().tolist(), timestamp_us=frame['timestamp_us'])
                 data = self.data.copy()
                 # Existing samples and models still use the level recorded during their capture.
                 if data.get('mocap_origin') or (data['samples'] and data['level'] is not None):
@@ -328,8 +421,7 @@ class StaticSpatial(MocapMotion):
                 else:
                     data.pop('mocap_level', None)
                 if not data['samples'] or data['level'] is None:
-                    aligned = aligned_mocap_frame(frame, data)
-                    data['level'] = dict(level, quaternion=list(aligned['quaternion']))
+                    data['level'] = level
                 self.save(data)
                 self.progress = '已采集水平参考姿态'
             elif action == 'collect':
@@ -341,8 +433,8 @@ class StaticSpatial(MocapMotion):
                     self.collect(signature)
                 patch.run(signature)
             elif action == 'home':
-                self.send_goals(home_goals(self.data['origin']), signature)
-                self.progress = '已下发六轴原点指令'
+                self.send_goals(list(enumerate(home_ticks(self.data), 1)), signature)
+                self.progress = '已下发前四轴原点指令' if self.end_ticks else '已下发六轴原点指令'
         except (OSError, ValueError, KeyError, TypeError, ServoError) as exc:
             failures = self.hold(signature) if self.sent_axes and (
                 self.cancel.is_set() or action in ('home', 'calibrate', 'sparse')) else []
@@ -354,5 +446,6 @@ class StaticSpatial(MocapMotion):
             self.pose_gap_seconds = previous_gap
             with self.lock, self.arm.lock:
                 self.patch_target = None
+                self.end_ticks = None
                 self.arm.spatial_busy = False
                 self.job = None

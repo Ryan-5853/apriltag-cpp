@@ -36,11 +36,11 @@ ASSETS = {
 }
 ACTIONS = {'connect', 'disconnect', 'begin', 'capture', 'save', 'cancel',
            'move', 'hold', 'grasp', 'simulate-position'}
-SPATIAL_ACTIONS = {'origin', 'level', 'home', 'clear', 'limits', 'collect', 'lookup', 'stop'}
+SPATIAL_ACTIONS = {'origin', 'level', 'home', 'save-home', 'clear', 'limits', 'collect', 'lookup', 'stop'}
 PLANE_ACTIONS = {'start', 'target', 'stop', 'supplement', 'calibrate', 'sparse', 'settings'}
 YAW_ACTIONS = {'collect', 'query', 'start', 'target', 'follow', 'stop'}
 VISION_ACTIONS = {'collect', 'query', 'start', 'target', 'follow', 'stop'}
-WORKFLOW_ACTIONS = {'create', 'select', 'import'}
+WORKFLOW_ACTIONS = {'extend', 'create', 'select', 'import'}
 
 
 class LocalHTTPServer(ThreadingHTTPServer):

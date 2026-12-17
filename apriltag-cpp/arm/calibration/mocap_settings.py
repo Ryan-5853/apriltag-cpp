@@ -56,12 +56,16 @@ class MocapSettings:
                 raise TrackingUnavailable('请先填写动捕 SSE 地址和机械臂刚体名称')
             if self.stream is None:
                 stream = MocapStream(stream_url=self.settings['url'], tracker=self.arm_name,
+                                     timeout=3., guard_delay=True,
                                      decode=partial(full_tracker_pose, name=self.arm_name))
                 self.stream = stream
                 stream.reader.start()
             received, frame, state = self.stream.snapshot()
-        if frame is None or time.monotonic() - received > STALE_SECONDS:
+        if frame is None:
             raise TrackingUnavailable(state or '动捕 SSE 暂时没有新帧')
+        age = time.monotonic() - received
+        if age > STALE_SECONDS:
+            raise TrackingUnavailable(f'动捕 SSE 已 {age:.2f} 秒无新帧，等待恢复')
         return frame
 
     def follow_stream(self):

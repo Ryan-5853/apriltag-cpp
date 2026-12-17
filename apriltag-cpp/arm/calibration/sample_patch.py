@@ -92,7 +92,7 @@ class SamplePatch:
 
         spatial.progress = '矩形补采 · 等待动捕与关节回读'
         ticks, _ = spatial.stable_pose()
-        fixed = capture['origin']['fixed_ticks']
+        fixed = spatial.fixed_targets()
         for axis, goal in zip(FIXED_AXES, fixed):
             if abs(ticks[axis - 1] - goal) > FIXED_TOLERANCE:
                 raise ServoError(f'请将固定轴 ID {axis} 调到原采样位置 {goal} ticks')

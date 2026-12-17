@@ -66,7 +66,8 @@ def select_sources(capture):
         i, j = divmod(index, len(elbows))
         j = j if i % 2 == 0 else len(elbows) - 1 - j
         start = index * len(offsets)
-        nearest = min(range(len(offsets)), key=lambda k: (tilt[start + k], abs(offsets[k])))
+        nearest = min(range(len(offsets)), key=lambda k: (
+            abs(samples[start+k].get('pitch_deg', tilt[start+k])), abs(offsets[k])))
         sample_index = start + nearest
         grid[i, j] = index
         rows.append(dict(sample_index=sample_index, tilt_deg=float(tilt[sample_index]),
@@ -175,12 +176,19 @@ def measured_domain(static, grid_triangles, extra, anchors, probes, thresholds=N
                 verified_points=[dict(uv_mm=list(uv), command_ticks=command) for uv, command in anchors.items()])
 
 
+def sent_ticks(row):
+    # Older automatic records sometimes stored feedback under command_ticks.
+    if 'axis_command_ticks' in row:
+        return [row['axis_command_ticks'][a - 1] for a in AXES]
+    return row.get('requested_ticks', row['command_ticks'])
+
+
 def model_limits(capture, extra=()):
     signature = capture['origin']['signature']
     limits, _, _, _ = sampling_plan(capture['settings'], signature)
     result = np.asarray(limits, dtype=int)
     if extra:
-        commands = np.asarray([row['command_ticks'] for row in extra])
+        commands = np.asarray([sent_ticks(row) for row in extra])
         actuator = np.array([axis_bounds(signature[axis - 1]) for axis in AXES])
         if np.any((commands < actuator[:, 0]) | (commands > actuator[:, 1])):
             raise ValueError('补采指令超出已标定的执行器行程')
@@ -221,7 +229,7 @@ def fit_inverse(capture, supplement=None, automatic=None, *, method=None, thresh
     if automatic is not None:
         if automatic['reference'] != automatic_reference(capture):
             raise ValueError('自动标定记录不属于当前静态批次')
-        auto_rows = automatic['samples']
+        auto_rows = [dict(r, command_ticks=sent_ticks(r)) for r in automatic['samples']]
         for row in sources:
             index = row['sample_index']
             kind = 'static' if index < len(capture['samples']) else 'legacy'
@@ -236,12 +244,9 @@ def fit_inverse(capture, supplement=None, automatic=None, *, method=None, thresh
             auto_uv = project([row['position'] for row in auto_rows], plane)
             low, high = model_limits(capture, extra).T
             for row, xy in zip(auto_rows, auto_uv):
-                actual = np.asarray(row['ticks'])
+                actual = np.asarray(row['command_ticks'])
                 if not np.all((low <= actual) & (actual <= high)):
                     continue
-                target = row.get('target_uv_mm', xy)
-                if row.get('verified') and np.linalg.norm(xy - target) <= config['position_mm']:
-                    anchors[point_key(target)] = actual.astype(int).tolist()
                 support.append(np.r_[xy, actual])
             uv = np.vstack((uv, auto_uv))
             for row in sources:
@@ -267,7 +272,11 @@ def fit_inverse(capture, supplement=None, automatic=None, *, method=None, thresh
         validation = mls_validation(mls_errors(points, commands, limits, method))
     signature = capture['origin']['signature']
     axes_endpoints = [[signature[axis - 1][side]['ticks'] for side in ('left', 'right')] for axis in AXES]
-    return dict(version=2 if extra else 1, coordinate_frame=capture['coordinate_frame'], plane=plane,
+    from plane_sampling import diagnostics
+    report = diagnostics(points, commands)
+    report.update(validation, plane_rms_mm=plane['rms_mm'], plane_max_mm=plane['max_abs_mm'],
+                  area_mm2=domain['area_mm2'])
+    return dict(report=report, command_space=True, version=2 if extra else 1, coordinate_frame=capture['coordinate_frame'], plane=plane,
                 joint_ids=list(AXES), fixed_joint_ids=list(FIXED_AXES),
                 fixed_ticks=capture['origin']['fixed_ticks'], endpoints=axes_endpoints,
                 command_limits_ticks=limits.tolist(),

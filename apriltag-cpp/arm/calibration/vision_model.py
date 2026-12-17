@@ -85,9 +85,11 @@ def fit_vision(pairs, known_offset=None, *, enforce=True):
             return (rotated - target - axes @ parameters[3:]).ravel()
 
         solution = least_squares(residual, np.r_[initial.as_rotvec(), [0., 0., 0.]], max_nfev=150)
+        if not solution.success:
+            raise ValueError(f'视觉安装偏移拟合未收敛（{solution.nfev} 次求值），请检查动捕原点及底座是否平移')
         jacobian = solution.jac
         norms = np.linalg.norm(jacobian, axis=0)
-        if (not solution.success or np.any(norms < 1e-6)
+        if (np.any(norms < 1e-6)
                 or np.linalg.svd(jacobian / norms, compute_uv=False)[-1] < .02
                 or np.linalg.svd(axes.reshape(-1, 3), compute_uv=False)[-1] < .08):
             raise ValueError('姿态变化不足以估计 tag 安装偏移，请使用更多不同姿态或填写已知偏移')
@@ -108,7 +110,101 @@ def depth_terms(points):
     return np.stack((x*x, y*y, z*z, x*y, x*z, y*z), axis=-1)
 
 
+def corner_rays(pairs):
+    optics = pairs[0]['optics']
+    if not isinstance(optics, dict) or not optics.get('calibrated'):
+        raise ValueError('姿态联合拟合需要已标定相机内参')
+    for key in ('fx','fy','cx','cy','tag_size_m','width','height'):
+        value = optics.get(key)
+        if type(value) not in (int,float) or not np.isfinite(value) or value <= 0:
+            raise ValueError('缺少有效的相机内参或 Tag 尺寸')
+    dist = optics.get('distortion')
+    if not isinstance(dist, list) or len(dist) != 5 or not all(
+            type(x) in (int,float) and np.isfinite(x) for x in dist):
+        raise ValueError('畸变参数无效')
+    if not all(row.get('optics') == optics and row.get('resolution') == [optics['width'], optics['height']]
+               for row in pairs):
+        raise ValueError('相机内参或分辨率发生变化')
+    pixels = np.asarray([row['corners_px'] for row in pairs], dtype=float)
+    if pixels.shape != (len(pairs),4,2) or not np.isfinite(pixels).all():
+        raise ValueError('需要四个有效的 Tag 角点')
+    focal = np.array([optics['fx'], optics['fy']])
+    distorted = (pixels - [optics['cx'], optics['cy']])/focal
+    rays = distorted.copy()
+    k1, k2, p1, p2, k3 = optics['distortion']
+    for _ in range(12):
+        x, y = np.moveaxis(rays, -1, 0)
+        r2 = x*x + y*y
+        radial = 1 + r2*(k1 + r2*(k2 + r2*k3))
+        tangent = np.stack([2*p1*x*y + p2*(r2+2*x*x), p1*(r2+2*y*y) + 2*p2*x*y], axis=-1)
+        rays = (distorted-tangent)/radial[..., None]
+    if not np.all(np.isfinite(rays)):
+        raise ValueError('角点去畸变失败')
+    return rays
+
+
+def fit_pose_model(pairs, known_offset):
+    """Fit camera extrinsics and a single rigid square in the measured body frame."""
+    rays = corner_rays(pairs)
+    camera = np.array([r['vision_xyz_mm'] for r in pairs])
+    arm = np.array([r['arm_xyz_mm'] for r in pairs])
+    body = Rotation.from_quat([r['body_to_arm_xyzw'] for r in pairs])
+    axes = body.as_matrix()
+    initial = fit_vision(pairs, known_offset, enforce=False)
+    rot = Rotation.from_quat(initial['rotation_xyzw'])
+    side = pairs[0]['optics']['tag_size_m']*1000.
+    square = np.array([[-1,-1,0],[1,-1,0],[1,1,0],[-1,1,0]])*(side/2)
+    # Approximate the two in-plane axes from the observed corner order.
+    xy = (rays-rays.mean(axis=1, keepdims=True))*camera[:,None,2:]
+    approx = np.concatenate([xy, np.zeros_like(xy[...,:1])], axis=2)
+    local = approx @ rot.as_matrix().T @ axes
+    mount = rigid_rotation(square, local.mean(axis=0))
+    center = camera.mean(axis=0)
+    if np.linalg.svd(camera-center, compute_uv=False)[-1]/np.sqrt(len(camera)) < MIN_SPREAD_MM:
+        raise ValueError('视觉采样覆盖不足以估计二次深度项')
+    radius = np.linalg.norm(camera-center, axis=1).max()
+    terms = depth_terms((camera-center)/radius)
+    start = np.r_[rot.as_rotvec(), initial['translation_mm'], mount.as_rotvec(),
+                  initial['tag_offset_body_mm'] if known_offset is None else [], 1., np.zeros(6)]
+
+    def errors(params):
+        rotation = Rotation.from_rotvec(params[:3])
+        tag = Rotation.from_rotvec(params[6:9])
+        offset = params[9:12] if known_offset is None else np.asarray(known_offset)
+        target = arm + axes @ offset
+        predicted = (target - params[3:6]) @ rotation.as_matrix()
+        corners = predicted[:,None,:] + tag.apply(square) @ axes.transpose(0,2,1) @ rotation.as_matrix()
+        corrected = camera*params[-7]
+        corrected[:,2] += terms @ params[-6:]
+        return corrected-predicted, corners[:,:,:2]-rays*corners[:,:,2:], offset
+
+    def objective(params):
+        xyz_error, ray_error, _ = errors(params)
+        # Four corner rays per center. Divide by sqrt(4) for equal per-pose weight.
+        return np.r_[xyz_error.ravel(), .5*ray_error.ravel(), .12*params[-6:]]
+
+    lower, upper = np.full_like(start, -np.inf), np.full_like(start, np.inf)
+    lower[-7], upper[-7] = .5, 2.
+    optimum = least_squares(objective, start, bounds=(lower, upper), max_nfev=150)
+    if not optimum.success:
+        raise ValueError('姿态联合拟合未收敛')
+    params = optimum.x
+    residuals, reprojection, offset = errors(params)
+    correction = dict(scale=float(params[-7]), center_mm=center.tolist(), radius_mm=float(radius),
+                      depth_mm=params[-6:].tolist(), bounds_mm=np.column_stack((camera.min(axis=0),camera.max(axis=0))).tolist())
+    validate_quadratic(correction)
+    distances = np.linalg.norm(residuals, axis=1)
+    return dict(rotation_xyzw=Rotation.from_rotvec(params[:3]).as_quat().tolist(),
+                translation_mm=params[3:6].tolist(), tag_offset_body_mm=offset.tolist(),
+                tag_rotation_body_xyzw=Rotation.from_rotvec(params[6:9]).as_quat().tolist(),
+                corner_rms_mm=float(np.sqrt(np.mean(np.sum(reprojection**2,axis=2)))),
+                rms_mm=float(np.sqrt(np.mean(distances**2))), max_error_mm=float(distances.max()),
+                residuals_mm=distances.tolist(), pair_count=len(pairs), correction=correction)
+
+
 def fit_camera_model(pairs, known_offset, kind):
+    if kind == 'mocap_pose':
+        return fit_pose_model(pairs, known_offset)
     rigid = fit_vision(pairs, known_offset, enforce=False)
     if kind == 'rigid':
         return rigid
@@ -187,6 +283,35 @@ def corrected_camera(camera, correction):
     return result
 
 
+def error_trends(pairs, vectors):
+    '''Bin out-of-fold prediction minus truth in camera axes, never training residuals.'''
+    camera = np.asarray([row['vision_xyz_mm'] for row in pairs])
+    axes = {'depth': camera[:, 2]}
+    if all(row.get('corners_px') is not None and row.get('resolution') for row in pairs):
+        pixels = np.mean([row['corners_px'] for row in pairs], axis=1)
+        center = np.array([[row['optics']['cx'], row['optics']['cy']] if row.get('optics')
+                           else np.asarray(row['resolution']) / 2 for row in pairs])
+        axes.update(u=pixels[:, 0], v=pixels[:, 1], radius=np.linalg.norm(pixels-center, axis=1))
+    if all('origin_pitch_deg' in row for row in pairs):
+        axes['pitch'] = np.array([row['origin_pitch_deg'] for row in pairs])
+    result = {}
+    for name, values in axes.items():
+        if np.ptp(values) < 1e-6:
+            continue
+        edges = np.linspace(values.min(), values.max(), min(8, len(pairs)//6)+1)
+        groups = np.searchsorted(edges[1:-1], values, side='right')
+        bins = []
+        for i, (lo, hi) in enumerate(zip(edges, edges[1:])):
+            block = vectors[groups == i]
+            item = dict(lo=float(lo), hi=float(hi), n=len(block))
+            if len(block):
+                item.update(bias=block.mean(axis=0).tolist(),
+                            rms=float(np.sqrt(np.mean(np.sum(block**2, axis=1)))))
+            bins.append(item)
+        result[name] = bins
+    return result
+
+
 def validate_vision_models(pairs, known_offset=None):
     """Compare held-out errors on the same four spatial blocks."""
     camera = np.asarray([row['vision_xyz_mm'] for row in pairs])
@@ -198,26 +323,34 @@ def validate_vision_models(pairs, known_offset=None):
     kinds = ['rigid', 'similarity']
     if len(pairs) >= MIN_QUADRATIC_PAIRS:
         kinds.append('quadratic_depth')
+        if all(row.get('optics') and 'corners_px' in row and 'mocap_timestamp_us' in row for row in pairs):
+            kinds.append('mocap_pose')
     for kind in kinds:
         try:
             model = fit_camera_model(pairs, known_offset, kind)
-            errors = np.empty(len(pairs))
+            vectors = np.empty((len(pairs), 3))
             for held in folds:
                 train = [row for i, row in enumerate(pairs) if i not in held]
                 fit = fit_camera_model(train, known_offset, kind)
                 corrected = corrected_camera(camera[held], fit.get('correction'))
                 predicted = Rotation.from_quat(fit['rotation_xyzw']).apply(corrected) + fit['translation_mm']
                 target = arm[held] + orientations[held] @ fit['tag_offset_body_mm']
-                errors[held] = np.linalg.norm(predicted - target, axis=1)
+                vectors[held] = Rotation.from_quat(fit['rotation_xyzw']).inv().apply(predicted - target)
+            errors = np.linalg.norm(vectors, axis=1)
         except (ValueError, np.linalg.LinAlgError) as exc:
             report[kind] = {'error': str(exc)}
             continue
         rms, worst = float(np.sqrt(np.mean(errors**2))), float(errors.max())
         report[kind] = dict(rms_mm=rms, max_error_mm=worst, fit_rms_mm=model['rms_mm'],
-                            fit_max_error_mm=model['max_error_mm'],
+                            fit_max_error_mm=model['max_error_mm'], trends=error_trends(pairs, vectors),
                             residuals_mm=np.minimum(errors, model['residuals_mm']).tolist())
-        if selected is None and (rms <= MAX_RMS_MM and worst <= MAX_ERROR_MM
-                                 and model['rms_mm'] <= MAX_RMS_MM and model['max_error_mm'] <= MAX_ERROR_MM):
+        if kind == 'mocap_pose':
+            report[kind].update(corner_rms_mm=model['corner_rms_mm'],
+                                tag_offset_body_mm=model['tag_offset_body_mm'],
+                                tag_rotation_body_xyzw=model['tag_rotation_body_xyzw'])
+        if (rms <= MAX_RMS_MM and worst <= MAX_ERROR_MM
+                and model['rms_mm'] <= MAX_RMS_MM and model['max_error_mm'] <= MAX_ERROR_MM
+                and (selected is None or (kind == 'mocap_pose' and rms < selected['validation']['rms_mm']))):
             selected = dict(model, kind=kind, validation=report[kind])
     return selected, report
 
@@ -385,12 +518,20 @@ class AircraftTarget:
             self.base_yaw = np.interp(home, [row['command_ticks'] for row in slices],
                                       [row['angle_deg'] for row in slices])
 
-    def target(self, position):
+    def target(self, position, extension=(AIRCRAFT_OFFSET_MM, 0., 0.)):
+        length, angle, height = extension
+        position = np.asarray(position, dtype=float)
+        if angle or height:
+            rotation = self.workspace.transform.rotation
+            delta = rotation.apply(position - self.center)
+            delta[2] -= height
+            delta = Rotation.from_euler('z', -angle, degrees=True).apply(delta)
+            position = self.center + rotation.inv().apply(delta)
         toward_center = self.center - position
         distance = np.linalg.norm(toward_center)
-        if not math.isfinite(distance) or distance < AIRCRAFT_OFFSET_MM:
+        if not math.isfinite(distance) or distance < length:
             raise ValueError('飞机 Tag 到旋转中心的距离小于追踪偏移或坐标无效')
-        return (position + (AIRCRAFT_OFFSET_MM / distance) * toward_center).tolist()
+        return (position + (length / distance) * toward_center).tolist() if length else position.tolist()
 
     def mounting_offset(self, result):
         ticks = result['command_ticks']

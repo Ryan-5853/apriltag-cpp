@@ -35,6 +35,8 @@ def saved_probes(automatic):
     probes = {}
     if automatic is None:
         return probes
+    if 'command_probes' in automatic:
+        return {point_key(r['target_uv_mm']): r for r in automatic['command_probes'].values()}
     priority = dict(level=0, unresolved=1, stalled=2, unreachable=3, verified=4)
     for key, run in automatic['runs'].items():
         bounds = np.asarray(run.get('bounds_uv_mm') or json.loads(key), dtype=float)

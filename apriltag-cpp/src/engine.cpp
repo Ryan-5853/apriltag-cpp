@@ -343,6 +343,10 @@ public:
     }
     json command(const json& req){
         std::string action=req.at("action");
+        if(action=="arm_emergency"){
+            arm_->emergencyHome();
+            return arm_->status();
+        }
         if(action=="arm_status")return arm_->status();
         if(action=="arm_slice")return arm_->slice(req.at("index").get<int>());
         if(action=="arm_install"){
@@ -370,6 +374,7 @@ public:
             auto next=arm_config_;
             next.merge_patch(req.at("config"));
             validateArm(next);
+            arm_->checkReturn(next);
             if(next.at("serial_device")==cfg_.j.at("landing").at("serial_device"))
                 throw std::runtime_error("机械臂和 MAVLink 需要独立串口");
             auto stored=cfg_.j;stored["arm"]=next;

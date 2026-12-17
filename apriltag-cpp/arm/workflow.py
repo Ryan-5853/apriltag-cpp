@@ -125,7 +125,9 @@ class PlaneLookup:
         self.low, self.spacing = low, spacing
         nu, nv = np.maximum(1, np.ceil((high - low) / spacing)).astype(int)
         grid = low + spacing * np.indices((nu + 1, nv + 1)).reshape(2, -1).T
-        batches = [inverse.fit_commands(grid[i:i + 256]) for i in range(0, len(grid), 256)]
+        # Bound temporary MLS arrays on the board for dense calibration sets.
+        batch = min(256, max(32, 100000 // len(inverse.points)))
+        batches = [inverse.fit_commands(grid[i:i + batch]) for i in range(0, len(grid), batch)]
         values = np.concatenate(batches).reshape(nu + 1, nv + 1, 3)
         self.values = smooth_limit(values, inverse.lo, inverse.hi)
 
@@ -413,7 +415,9 @@ def feedback_table(record, capture, candidates):
         rotation = Rotation.from_matrix(np.diag([-1., -1., 1.])) * rotation
     base = origin['fixed_ticks'][0]
     sources = candidates + [dict(row, ticks=[base, *row['ticks']]) for row in capture['samples']]
-    poses = [dict(ticks=row['ticks'][:4], position=row['position'],
+    # The lookup is queried with inverse-model command ticks, while automatic
+    # samples record readback ticks separately; key poses by the command ticks.
+    poses = [dict(ticks=row.get('command_ticks', row['ticks'])[:4], position=row['position'],
                   quaternion=(Rotation.from_quat(row['quaternion']) * rotation).as_quat())
              for row in sources]
     poses.extend(dict(ticks=row['ticks'][:4], position=row['arm_xyz_mm'], quaternion=row['body_to_arm_xyzw'])
@@ -472,6 +476,9 @@ def compile_workflow(bundle):
             for tick in (close_tick, open_tick)):
         raise ValueError('夹爪端点无效')
     dataset = files.get('spatial.yaw-slices', {})
+    if dataset.get('extension') and (not dataset.get('complete') or dataset.get('reference') != reference
+            or sorted(dataset['yaw_ticks']) != sorted(row['command_ticks'] for row in yaw['slices'])):
+        raise ValueError('请先完成底座新增 Yaw 切片补采与拟合')
     samples = dataset['samples'] if dataset.get('complete') and dataset['reference'] == reference else []
     automatic = files.get('spatial.automatic')
     if automatic and automatic['reference'] != automatic_reference(capture):
@@ -522,7 +529,20 @@ def array_json(value):
 def main():
     if os.name == 'posix':
         import resource
-        resource.setrlimit(resource.RLIMIT_CPU, (45, 46))
+        import signal
+        # The web service is bound to web_cpus; let the parser use every core.
+        try:
+            os.sched_setaffinity(0, set(range(os.cpu_count() or 1)))
+        except (AttributeError, OSError):
+            pass
+        cpu_seconds = 120
+
+        def timeout(signum, frame):
+            os.write(2, f'工作流解析超时，已达到 {cpu_seconds} 秒 CPU 时间上限。请检查平面样本数和查表网格大小。\n'.encode())
+            raise SystemExit(1)
+
+        signal.signal(signal.SIGXCPU, timeout)
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds + 5))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path)
     parser.add_argument('runtime_table', type=Path)

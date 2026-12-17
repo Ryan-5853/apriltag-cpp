@@ -71,6 +71,14 @@ function makeCard(joint) {
     controls[end || action] = button;
     button.addEventListener('click', () => {
       const payload = { id: joint.id };
+      if (action === 'extend') {
+        const side = state.draft.left !== null ? 'left' : 'right';
+        const tick = state.draft[side];
+        const count = find('.base-extension input').valueAsNumber;
+        if (window.confirm(`请确认相机和底座相对位置未变化。将底座${side === 'left' ? '左' : '右'}端扩至 ${tick} ticks，计划新增 ${count} 片。将断开串口并切换到新实例，原实例保留。确认继续？`))
+          operate('workflows/extend', {side, tick, count});
+        return;
+      }
       if (end) payload.end = end;
       if (action === 'simulate-position') payload.ticks = simulationInput.valueAsNumber;
       operate(action, payload);
@@ -132,7 +140,10 @@ function renderJoint(joint) {
   find('.simulator').hidden = !state.simulator;
   simulationInput.disabled = busy || !draft;
   controls['simulate-position'].disabled = simulationInput.disabled;
+  const expandable = Boolean(draft && joint.id === 1 && joint.compatible);
+  find('.base-extension').hidden = controls.extend.hidden = !expandable;
   if (draft) {
+    controls.extend.disabled = busy || !live || draft.wrapped || (draft.left === null) === (draft.right === null);
     for (const end of ['left', 'right']) {
       const label = end === 'left' ? '左端' : '右端';
       controls[end].textContent = draft[end] === null ? `采集${label}` : `${label} ${draft[end]} · 重采`;

@@ -34,6 +34,10 @@
   };
   const defaults = Object.fromEntries(Object.entries(options).map(([key, input]) => [key, input.value]));
   const tickInputs = [...get('lookup-form').querySelectorAll('input')];
+  const homeInputs = [...get('home-fields').querySelectorAll('input')];
+  const homeValues = () => homeInputs.map(input => input.valueAsNumber);
+  const fillHome = ticks => homeInputs.forEach((input, i) => { input.value = ticks?.[i] ?? ''; });
+  let displayedHome;
   const canvas = get('workspace-plot');
   const ctx = canvas.getContext('2d');
   let spatial;
@@ -113,12 +117,30 @@
     const tracking = live.pose && performance.now() - lastFrameAt < 1700;
     const validLive = tracking && live.pose.position;
     const disabled = pending || working || armSnapshot?.spatial_busy || !armed;
+    for (const id of ['static-manual-end','plane-control-manual-end','yaw-manual-end','vision-manual-end']) {
+      const field = get(id);
+      field.closest('label').hidden = Boolean(spatial.end_home);
+      if (spatial.end_home) field.checked = true;
+      let note = get(id + '-home');
+      if (!note) {
+        note = document.createElement('p');
+        note.id = id + '-home';
+        field.closest('label').after(note);
+      }
+      note.hidden = !spatial.end_home;
+      if (spatial.end_home) note.textContent = `统一末端原点 · ID 5 腕旋转 ${spatial.end_home[0]} / ID 6 夹爪 ${spatial.end_home[1]} ticks`;
+    }
+    get('static-end-help').hidden = Boolean(spatial.end_home);
+    get('static-manual-end').disabled = pending || working || Boolean(armSnapshot?.spatial_busy);
+    if (spatial.end_ticks && !get('static-manual-end').dataset.touched) {
+      get('static-manual-end').checked = get('plane-control-manual-end').checked = true;
+    }
     const settings = spatial.settings;
     const encoded = JSON.stringify([origin?.timestamp_us, settings]);
     rows.forEach(({ hint, inputs, count }, index) => {
       const record = armSnapshot?.joints[index + 1]?.calibration;
       hint.textContent = record && origin ?
-        `原点 ≈ ${normalized(origin.ticks[index], record).toFixed(4)}` : '';
+        `回零 ≈ ${normalized(spatial.home_ticks[index + 1], record).toFixed(4)}` : '';
       if (encoded !== lastSettings) {
         inputs.forEach((input, side) => { input.value = settings?.ranges[index][side] ?? ''; });
         count.value = settings?.counts[index] ?? '';
@@ -131,9 +153,29 @@
     const saved = JSON.stringify(settingsValues()) === JSON.stringify(settings);
     get('sampling-fields').disabled = disabled || !origin;
     get('capture-origin').disabled = disabled;
+    get('marker-changed').disabled = disabled || !origin;
     get('capture-origin').textContent = origin ? '重新采集动捕原点' : '采集当前位置为原点';
     get('capture-level').disabled = disabled || !origin;
-    get('return-origin').disabled = disabled || !origin;
+    const homeKey = JSON.stringify([origin?.timestamp_us, spatial.home_ticks]);
+    if (displayedHome !== homeKey) {
+      fillHome(spatial.home_ticks);
+      displayedHome = homeKey;
+    }
+    homeInputs.forEach((input, i) => {
+      const record = armSnapshot?.joints[i].calibration;
+      if (!record) return;
+      input.min = Math.min(record.left.ticks, record.right.ticks);
+      input.max = Math.max(record.left.ticks, record.right.ticks);
+      input.title = `${input.min}–${input.max} ticks`;
+    });
+    const dirtyHome = origin && homeValues().some((v,i) => v !== spatial.home_ticks[i]);
+    get('home-fields').disabled = disabled || !origin;
+    get('home-read').disabled = !armSnapshot?.joints.every(j => Number.isInteger(j.ticks));
+    get('save-home').disabled = !dirtyHome && Boolean(spatial.end_home);
+    get('home-info').textContent = !origin ? '采集初始原点后可编辑。' : dirtyHome ?
+      '关节原点尚未保存。保存不会移动机械臂。' :
+      '保存后，强制回原点使用六轴数值，后续标定统一保持 ID 5、6。保存不移动机械臂，不改写动捕参考系。';
+    get('return-origin').disabled = disabled || !origin || dirtyHome;
     get('clear-spatial').disabled = pending || working || armSnapshot?.spatial_busy || !origin;
     get('space-stop').disabled = !working;
     get('save-limits').disabled = saved;
@@ -144,12 +186,15 @@
     const joints = armSnapshot?.joints.slice(1, 4);
     get('use-readback').disabled = !joints?.every((joint) => joint.ticks != null);
     get('origin-info').textContent = origin ?
-      `动捕原点 (${fmt((spatial.mocap_origin ?? origin).position)}) mm · 固定 ID 1 / 5 / 6 (${origin.fixed_ticks.join(', ')}) ticks` :
+      `动捕原点 (${fmt((spatial.mocap_origin ?? origin).position)}) mm` +
+      (spatial.mocap_origin?.alignment_deg != null ? ` · 旋转补偿 ${spatial.mocap_origin.alignment_deg.toFixed(3)}°` : '') +
+      (spatial.end_ticks && !spatial.end_home ? ` · 平面采样 ID 5 / 6 (${spatial.end_ticks.join(', ')}) ticks` : '') :
       '等待采集原点';
     get('level-info').textContent = spatial.level ? ' 已采集。' : ' 待采集。';
     get('tracking').textContent = armSnapshot?.simulator ? '模拟动捕' :
       `${spatial.tracker} · ${tracking ? '实时' : live.waiting ? '等待动捕恢复' : '等待动捕'}`;
-    const tilt = live.pose?.tilt_deg == null ? '' : ` · 相对水平参考的倾斜 ${live.pose.tilt_deg.toFixed(2)}°`;
+    const tilt = live.pose?.pitch_deg == null ? '' :
+      ` · 俯仰 ${live.pose.pitch_deg.toFixed(2)}° · 总倾角 ${live.pose.tilt_deg.toFixed(2)}°（仅记录）`;
     get('live-pose').textContent = validLive ?
       `XYZ (${fmt(live.pose.position)}) mm · 相对四元数 (${fmt(live.pose.quaternion, 3)})${tilt}` : '暂无有效的相对位姿';
     get('space-progress').textContent = [spatial.progress,
@@ -175,7 +220,8 @@
     if (['clear', 'limits'].includes(action)) lookup = null;
     render();
     try {
-      await request(`spatial/${action}`, { ...payload, session: armSnapshot?.session });
+      const manual = action === 'home' && spatial.end_home ? false : get('static-manual-end').checked;
+      await request(`spatial/${action}`, { ...payload, manual_end: manual, session: armSnapshot?.session });
       await refresh();
     } catch (exc) {
       error = exc.message;
@@ -206,10 +252,41 @@
     }
   }
 
-  get('capture-origin').onclick = () => send('origin');
+  for (const id of ['static-manual-end', 'plane-control-manual-end']) {
+    get(id).onchange = () => {
+      get('static-manual-end').dataset.touched = '1';
+      for (const field of ['static-manual-end','plane-control-manual-end','yaw-manual-end','vision-manual-end']) {
+        get(field).checked = get(id).checked;
+      }
+      get('vision-manual-end').dispatchEvent(new Event('change'));
+    };
+  }
+  get('capture-origin').onclick = () => {
+    const marker = get('marker-changed');
+    send('origin', {marker_changed: !marker.disabled && marker.checked});
+    marker.checked = false;
+  };
   get('capture-level').onclick = () => send('level');
+  get('home-form').oninput = render;
+  get('home-form').onsubmit = event => {
+    event.preventDefault();
+    send('save-home', {ticks: homeValues()});
+  };
+  get('home-read').onclick = () => {
+    fillHome(armSnapshot.joints.map(j => j.ticks));
+    render();
+  };
+  get('home-reset').onclick = () => {
+    const {ticks, fixed_ticks: fixed} = spatial.origin;
+    fillHome([fixed[0], ...ticks, ...fixed.slice(1)]);
+    render();
+  };
   get('return-origin').onclick = () => {
-    if (window.confirm('将直接下发已记录的六轴原点位置。确认运动路径无障碍后开始？')) send('home');
+    const keep = !spatial.end_home && get('static-manual-end').checked;
+    const axes = keep ? '前四轴' : '六轴';
+    const ticks = spatial.home_ticks;
+    const targets = ticks.slice(0, keep ? 4 : 6);
+    if (window.confirm(`将下发${axes}原点位置 ${targets.join(' / ')} ticks。确认运动路径无障碍后开始？`)) send('home', {ticks});
   };
   get('clear-spatial').onclick = () => {
     if (window.confirm('清除静态标定原点、采样参数和样本？')) {

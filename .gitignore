@@ -42,3 +42,9 @@ id_ed25519*
 id_rsa*
 *.pem
 *.key
+
+# 板卡同步临时包和动捕连接配置。保留 calibration/ 下的标定快照。
+*.tgz
+*.tar.zst
+**/mocap-settings.json
+**/.spatial.*.tmp

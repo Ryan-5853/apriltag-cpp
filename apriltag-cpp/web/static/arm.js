@@ -1,5 +1,7 @@
 (() => {
   const byId = id => document.getElementById(id);
+  const post = byId('postForm');
+  let postDirty = false;
   const form = byId('armForm');
   const canvas = byId('armCanvas');
   const ctx = canvas.getContext('2d');
@@ -24,15 +26,17 @@
   }
 
   function actions() {
+    post.querySelector('fieldset').disabled = busy || !state || state.enabled;
+    for (const axis of ['u','v','h']) post.elements['post_'+axis+'_mm'].disabled = post.elements.post_custom.value !== '1';
     const wantedPort = form.elements.serial_device.value;
     const configuredPort = state?.config?.serial_device;
     const available = state?.serial_ports?.includes(configuredPort);
     form.querySelector('fieldset').disabled = busy || !state || state.enabled;
-    byId('armStart').disabled = busy || dirty || !state?.workspace || !available || state.enabled || wantedPort !== configuredPort;
+    byId('armStart').disabled = busy || dirty || postDirty || !state?.level_available || !available || state.enabled || wantedPort !== configuredPort;
     byId('armStop').disabled = busy || !state?.enabled;
-    byId('armGrasp').disabled = busy || !state?.gripper_ready;
+    byId('armGrasp').disabled = busy || !state?.gripper_ready || !state.exact_reachable || state.grabbing || state.close_confirmed;
     byId('armRelease').disabled = busy || !state?.gripper_release_ready;
-    const graspStatus = graspFeedback || graspAvailability();
+    const graspStatus = state?.gripper_error || graspFeedback || graspAvailability();
     if (byId('armGraspFeedback').textContent !== graspStatus) text('armGraspFeedback', graspStatus);
     byId('armImport').disabled = busy || !state || state.enabled || !file.files.length;
     byId('armClear').disabled = busy || !state || state.enabled || !(state.workspace || state.import_error);
@@ -40,6 +44,7 @@
 
   function graspAvailability() {
     if (!state) return '等待读取夹爪状态';
+    if (state.emergency || state.post_state) return '跟踪已锁定，下一轮请先停止发送';
     if (state.gripper_ready && state.gripper_release_ready) return '';
     if (state.serial_error) return state.serial_error;
     if (!state.workspace) return '请先导入机械臂工作流';
@@ -138,10 +143,26 @@
         data.in_range === false ? '超出查表范围' : '追踪关闭');
     badge.dataset.tone = data.serial_error || data.in_range === false ? 'error' :
       (data.in_range ? 'ok' : 'pending');
-    text('armState', data.message);
+    byId('armAbortBar').hidden = !data.enabled;
+    const phase = {extending:'锁定伸出',holding:'停留中',returning:'水平回程',done:'回程指令已发送'};
+    if (data.emergency || data.post_state || data.height_blocked)
+      badge.textContent = data.emergency ? '急停锁定' : data.height_blocked ? (data.enabled ? '高度保护 · 回原点' : '高度限制') : phase[data.post_state];
+    text('abortStatus', data.emergency ? data.message + (data.gripper_error || '') : data.post_state ? phase[data.post_state] : '');
+    text('armMinHeight', data.config.min_height_mm);
+    post.elements.post_h_mm.min = data.config.min_height_mm;
+    if (!postDirty) for (const field of post.querySelectorAll('[name]')) field.value = data.config[field.name];
+    if (data.enabled) text('postFeedback', '停止发送后可修改参数。');
+    else if (previous?.enabled) text('postFeedback', '');
+    text('armState', data.message + (data.remaining_ms ? ' · '+data.remaining_ms+' ms' : ''));
+    const mode = data.close_confirmed ? '已下发收紧' : data.grabbing ? '抓取中' :
+      data.auto_armed ? '自动待命' : !data.enabled && data.config.auto_grasp ? '自动 · 未启动' : '手动';
+    text('armMode', mode + ' / ' + (data.stable_ms ?? 0) + ' ms');
+    text('armVelocity', [data.horizontal_mm_s, data.vertical_mm_s].map(v => number(v)).join(' / '));
+    if (data.close_confirmed) graspFeedback = '夹爪收紧指令已确认，实际抓取结果请现场确认';
+    else if (!busy && graspFeedback.startsWith('夹爪收紧指令已确认')) graspFeedback = '';
     text('armHomeHint', !ws ? '导入包含关节原点的工作流后可自动收回。' :
-      data.level_available ? '追踪和收回按速度定时发送水平位置目标。俯仰显示为指令角度。' :
-      data.home_available ? '重新导入水平标定工作流可启用分步调平。' :
+      data.level_available ? '跟踪、抓取和回程按关节同步速度调平。俯仰为指令角度。' :
+      data.home_available ? '开始跟踪需导入包含水平标定的工作流。' :
       '当前工作流缺少关节原点。重新导入工作流后可自动收回。');
     text('armTag', vector(data.tag_xyz_mm));
     text('armOptical', vector(data.target_camera_mm));
@@ -160,7 +181,7 @@
         menu.replaceChildren(...devices.map(path => new Option(
           (/^\/dev\/ttyS\d+$/.test(path) ? 'UART' + path.slice(9) + ' · ' : '') + path, path)));
       }
-      for (const [key, value] of Object.entries(data.config)) form.elements[key].value = value;
+      for (const [key, value] of Object.entries(data.config)) if (form.elements[key]) form.elements[key].value = value;
     }
     if (ws && follow.checked && Number.isFinite(data.target_uvh_mm?.[2])) {
       const [low, high] = ws.heights_mm;
@@ -181,7 +202,7 @@
       const data = await request(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body});
       if (path === '/config') dirty = false;
       render(data);
-      if (path === '/grasp') graspFeedback = `夹爪舵机已确认收紧指令（归一化 0 · ${data.grasp_ticks} ticks）`;
+      if (path === '/grasp') graspFeedback = '已请求精确抓取，等待夹爪确认';
       else if (path === '/release') graspFeedback = `夹爪舵机已确认松开指令（${data.release_ticks} ticks）`;
       else text('armFeedback', path === '/import' ? '工作流已导入，反向表已生成' :
         path === '/clear' ? '反向表已清除，追踪参数已保留' :
@@ -193,6 +214,23 @@
     finally { busy = false; actions(); }
   }
 
+  byId('armEmergency').onclick = async () => {
+    text('abortStatus', '正在请求急停…');
+    try {
+      render(await request('/emergency', {method:'POST', headers:{'Content-Type':'application/json'},body:'{}'}));
+    } catch (e) { text('abortStatus', '急停未确认，请重试。'+e.message); }
+  };
+  post.oninput = () => { postDirty=true; actions(); text('postFeedback','尚未保存'); };
+  post.onsubmit = async event => {
+    event.preventDefault();
+    const body = Object.fromEntries([...new FormData(post)].map(([k,v])=>[k,Number(v)]));
+    busy=true; actions();
+    try {
+      const data=await request('/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+      postDirty=false;render(data);text('postFeedback','已保存，下一轮抓取生效。');
+    } catch(e) {text('postFeedback',e.message);}
+    finally {busy=false;actions();}
+  };
   form.addEventListener('input', () => { dirty = true; actions(); });
   form.addEventListener('submit', event => {
     event.preventDefault();
@@ -218,7 +256,7 @@
   slider.addEventListener('input', () => { updateSlice(); redraw(); });
 
   async function poll() {
-    if (overviewVisible() && !busy) {
+    if (!document.hidden && !busy) {
       try {
         const next = await request('', {signal: AbortSignal.timeout(2500)});
         if (!busy) render(next);
@@ -232,7 +270,7 @@
         }
       }
     }
-    setTimeout(poll, overviewVisible() ? 125 : 500);
+    setTimeout(poll, overviewVisible() || state?.enabled ? 125 : 500);
   }
   poll();
 })();

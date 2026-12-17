@@ -15,10 +15,17 @@
     get('state').textContent = status.collecting ? '正在采样' : status.follow ? '动捕实时追踪已启用' :
       status.open_loop_tracking ? '飞机开环追踪已启用' :
       status.tracking ? '三维追踪已启用' :
-      status.model ? '三维模型可用' : status.model_stale ? '原点已更新，请重新标定 yaw' :
+      status.extension ? '等待补采新增切片' : status.model ? '三维模型可用' : status.model_stale ? '原点已更新，请重新标定 yaw' :
       status.planar_ready ? '等待 yaw 标定' : '等待平面模型';
     get('sampling-fields').disabled = operation || !status.ready;
-    get('restart').hidden = !status.error || !status.visited;
+    const plan = status.extension;
+    get('extra').hidden = get('plan').hidden = !plan;
+    get('regular').hidden = Boolean(plan);
+    if (plan) {
+      get('plan').textContent = `底座 ${plan.old_tick} → ${plan.new_tick} ticks。保留 ${plan.start} 个旧点，新增指令 ${plan.goals.join('、')} ticks。请连接设备，核对动捕原点和末端姿态。完成后到页面顶部生成反向表。`;
+      get('retry').hidden = status.visited <= plan.start;
+    }
+    get('restart').hidden = !status.visited;
     get('query').disabled = operation || !status.model || !status.planar_ready;
     get('start').disabled = operation || !status.ready || !status.model;
     get('follow').disabled = operation || !status.ready || !status.model;
@@ -26,7 +33,8 @@
     get('send').disabled = operation || !lease;
     get('stop').disabled = operation || !(status.collecting || status.tracking);
     get('stop').textContent = status.open_loop_tracking ? '停止发送' : '停止并保持';
-    get('progress').textContent = [status.progress, status.total ? `${status.visited}/${status.total} 个实测点` : '']
+    get('progress').textContent = [status.progress, status.total ? `${status.visited}/${status.total} 个实测点` : '',
+      status.end_ticks ? `采样 ID 5 / 6 (${status.end_ticks.join(', ')}) ticks` : '']
       .filter(Boolean).join(' · ');
     get('error').textContent = error || status.error || '';
     get('error').hidden = !get('error').textContent;
@@ -73,6 +81,7 @@
     if (!initialized) {
       initialized = true;
       get('speed').value = status.default_speed;
+      if (status.end_ticks) get('manual-end').checked = true;
     }
   }
 
@@ -92,10 +101,21 @@
     }
   }
 
+  for (const id of ['append', 'retry']) {
+    get(id).onclick = () => {
+      const retry = id === 'retry';
+      if (window.confirm((retry ? '将丢弃本次新增部分的采样进度。' : '') +
+        '机械臂将移动至新增切片及原有平面采样点。请确认全程无干涉、动捕有效、相机与底座相对位置未变。'))
+        perform(() => request('yaw/collect', {session: status.session, append: true, retry}));
+    };
+  }
   get('sampling').addEventListener('submit', (event) => {
     event.preventDefault();
+    if (status.extension) return;
+    if (status.complete && !window.confirm('这会从头采集并替换此实例的全部 Yaw 样本，确认继续？')) return;
     const restart = event.submitter === get('restart');
     perform(() => request('yaw/collect', { session: status.session, restart,
+      manual_end: get('manual-end').checked,
       range: [get('low').valueAsNumber, get('high').valueAsNumber],
       count: get('count').valueAsNumber, points_per_slice: get('points').valueAsNumber }));
   });

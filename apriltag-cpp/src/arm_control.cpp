@@ -2,6 +2,7 @@
 #include <asm/ioctls.h>
 #include <asm/termbits.h>
 #include <cerrno>
+#include <deque>
 #include <cmath>
 #include <fcntl.h>
 #include <filesystem>
@@ -197,9 +198,18 @@ public:
             throw std::runtime_error(axis+"扭矩启用未确认");
     }
 
-    void moveGripper(int ticks,bool close) {
-        writeServo(armGripperGoal(ticks,close));
-        verifyGoal(GripperId,ticks,close?MaxSpeed:ManualSpeed,close?MaxAcceleration:ManualAcceleration);
+    void openImmediately(int ticks) {send(armGripperGoal(ticks,false));}
+
+    void moveGripper(int ticks,bool close,bool already_sent=false) {
+        // Send the open target before any read. A stalled jaw may reject
+        // reads or report a fault while still accepting a new goal.
+        if (!already_sent) writeServo(armGripperGoal(ticks,close));
+        if (!close) {
+            const auto state=readRegister(GripperId,Torque,8);
+            if (state[0]==0 && word(state,2)==ticks && state[1]==MaxAcceleration && word(state,6)==MaxSpeed)
+                writeServo(packet(GripperId,Write,{Torque,1}));
+        }
+        verifyGoal(GripperId,ticks,MaxSpeed,MaxAcceleration);
     }
 
     HomeTicks homePositions() {
@@ -315,7 +325,12 @@ std::optional<ArmPose> armLevelStep(const ArmLevelModel& model,const ArmPose& pr
 
 json armDefaults() {
     return {{"serial_device","/dev/ttyS7"},{"serial_baud",1000000},{"target_tag_id",0},
-            {"speed",300},{"acceleration",50},{"max_age_ms",100},{"min_margin",0}};
+            {"speed",300},{"acceleration",50},{"max_age_ms",100},{"min_margin",0},
+            {"track_back_mm",40.},{"track_left_mm",0.},{"track_up_mm",0.},
+            {"auto_grasp",0},{"horizontal_mm_s",60},{"vertical_mm_s",40},{"stable_ms",200},
+            {"min_height_mm",ArmLookup::DefaultMinHeight},{"post_custom",0},{"post_wait_ms",1000},{"post_speed",1000},
+            {"post_u_mm",0.},{"post_v_mm",0.},{"post_h_mm",300.},
+            {"grasp_speed",2400},{"extension_mm",125.84288393071735},{"extension_deg",0.},{"extension_z_mm",0.}};
 }
 
 void validateArm(const json& arm) {
@@ -331,6 +346,35 @@ void validateArm(const json& arm) {
     intParam(arm,"acceleration",1,MaxAcceleration);
     intParam(arm,"max_age_ms",10,250);
     intParam(arm,"min_margin",0,255);
+    intParam(arm,"auto_grasp",0,1);
+    intParam(arm,"horizontal_mm_s",0,10000);
+    intParam(arm,"vertical_mm_s",0,10000);
+    intParam(arm,"stable_ms",0,5000);
+    intParam(arm,"post_custom",0,1);
+    intParam(arm,"post_wait_ms",0,60000);
+    intParam(arm,"post_speed",100,MaxSpeed);
+    for(auto key:{"post_u_mm","post_v_mm","post_h_mm"}) {
+        const auto& v=arm.at(key);
+        if(!v.is_number()||!std::isfinite(v.get<double>())||std::abs(v.get<double>())>3000.)
+            throw std::runtime_error("抓取后坐标无效");
+    }
+    const int min_height=intParam(arm,"min_height_mm",0,3000);
+    if (arm.at("post_custom").get<int>() && arm.at("post_h_mm").get<double>()<min_height)
+        throw std::runtime_error("自定义回程 H 低于跟踪高度下限，请先调高回程 H 或改为回原点");
+    intParam(arm,"grasp_speed",100,MaxSpeed);
+    for (auto key:{"track_back_mm","track_left_mm","track_up_mm"}) {
+        const auto& v=arm.at(key);
+        if (!v.is_number()||!std::isfinite(v.get<double>())||std::abs(v.get<double>())>500||
+            (std::string(key)=="track_back_mm"&&v.get<double>()<0))
+            throw std::runtime_error("跟踪距离超出范围");
+    }
+    for (auto key:{"extension_mm","extension_deg","extension_z_mm"}) {
+        const auto& v=arm.at(key);
+        if (!v.is_number() || !std::isfinite(v.get<double>()) ||
+            (std::string(key)=="extension_mm" && v.get<double>()<0.) ||
+            (std::string(key)=="extension_deg" && std::abs(v.get<double>())>180.))
+            throw std::runtime_error("飞机追踪偏移参数无效");
+    }
 }
 
 std::vector<uint8_t> armGoals(const std::array<int,4>& ticks,
@@ -354,8 +398,8 @@ std::vector<uint8_t> armGoals(const std::array<int,4>& ticks,
     return frame;
 }
 
-std::vector<uint8_t> armGripperGoal(int ticks,bool close) {
-    return positionWrite(GripperId,ticks,close?MaxSpeed:ManualSpeed,close?MaxAcceleration:ManualAcceleration);
+std::vector<uint8_t> armGripperGoal(int ticks,bool /*close*/) {
+    return positionWrite(GripperId,ticks,MaxSpeed,MaxAcceleration);
 }
 
 struct ArmControl::Impl {
@@ -369,6 +413,11 @@ struct ArmControl::Impl {
     std::atomic<int> target_id{0};
     bool quit=false,enabled=false,verified=false;
     bool gripper_commanded=false;
+    ArmLookupResult frozen;
+    uint64_t return_due=0;
+    std::array<int,4> return_pose{};
+    bool emergency=false,open_pending=false,open_sent=false;
+    bool manual=false,grabbing=false,closed=false,auto_blocked=false;
     std::optional<HomeMotion> homing;
     std::unique_ptr<Serial> bus;
     uint64_t generation=0,revision=0,not_before=0,tx=0,busy=0;
@@ -376,7 +425,7 @@ struct ArmControl::Impl {
     json config;
     json result=json::object();
     std::shared_ptr<const ArmLookup> model;
-    std::string serial_error,import_error;
+    std::string serial_error,import_error,gripper_error;
     std::optional<std::array<int,4>> applied;
     std::optional<double> ready_to_write_ms,frame_to_write_ms;
     std::optional<double> level_command_pitch_deg;
@@ -415,6 +464,10 @@ struct ArmControl::Impl {
         latest={};
         verified=false;
         gripper_commanded=false;
+        frozen={};return_due=0;
+        emergency=open_pending=open_sent=false;
+        manual=grabbing=closed=auto_blocked=false;
+        gripper_error.clear();
         homing.reset();
         level_command_pitch_deg.reset();
         level_parking=level_home_target_sent=false;
@@ -426,11 +479,15 @@ struct ArmControl::Impl {
     void run() {
         uint64_t consumed=0,state=std::numeric_limits<uint64_t>::max(),home_due=0;
         uint64_t level_due=0,valid_until=0;
-        bool sent=false,level_sent=false;
+        bool sent=false,level_sent=false,height_return=false;
         std::optional<ArmPose> level_command;
         std::string level_message;
         std::optional<ArmPoint> seed;
         std::optional<int> yaw;
+        std::deque<std::pair<uint64_t,ArmPoint>> history;
+        uint64_t stable_since=0;
+        std::optional<ArmPoint> last_request;
+        ArmLookupResult boundary;
         std::unique_lock<std::mutex> lock(mutex);
         auto updated=[&]{return quit||state!=generation||revision!=consumed;};
         while (!quit) {
@@ -442,10 +499,12 @@ struct ArmControl::Impl {
             if (quit) break;
             if (state!=generation) {
                 state=generation;bus.reset();seed.reset();yaw.reset();sent=false;home_due=0;
-                level_due=valid_until=0;level_sent=false;
+                level_due=valid_until=0;level_sent=height_return=false;
+                history.clear();stable_since=0;last_request.reset();boundary={};
                 level_command.reset();level_message.clear();
             }
-            const auto current=latest;
+            const bool retreat=emergency;
+            const auto current=(retreat||frozen.ticks)?Observation{}:latest;
             consumed=revision;
             auto lookup=model;
             auto settings=config;
@@ -476,20 +535,109 @@ struct ArmControl::Impl {
                     next["frame_id"]=current.frame;
                     next["frame_stamp_ns"]=current.stamp;
                 }
-                ArmLookupResult solution;
-                if (!current.frame||current.id!=id||current.matches==0) next["message"]="等待目标 Tag "+std::to_string(id);
+                ArmLookupResult solution,exact;
+                bool visible=false,can_grasp=false,limited=false,slow=false,blocked=false;
+                const int min_height=settings.at("min_height_mm");
+                // Once triggered, finish sending the level home trajectory even
+                // if the next frame is missing or crosses back above the limit.
+                if (height_return&&!retreat) blocked=true;
+                else if (!current.frame||current.id!=id||current.matches==0) next["message"]="等待目标 Tag "+std::to_string(id);
                 else if (current.matches!=1) next["message"]="同一帧发现多个目标 Tag";
                 else if (!fresh) next["message"]="视觉帧已过期";
                 else if (!current.posed||current.approximate) next["message"]="目标缺少已标定的相机位姿";
                 else if (!std::isfinite(current.margin)||current.margin<settings.at("min_margin").get<int>())
                     next["message"]="Tag 决策裕量低于设置值";
+                else if (!std::isfinite(cv::norm(current.tag))||cv::norm(current.tag)>1e5)
+                    next["message"]="无效目标坐标";
                 else {
+                    visible=true;
                     const auto begin=nowNs();
-                    solution=lookup->query(current.tag,yaw,seed);
+                    exact=lookup->query(current.tag,yaw,seed,ArmPoint(
+                        settings.at("extension_mm").get<double>(),settings.at("extension_deg").get<double>(),
+                        settings.at("extension_z_mm").get<double>()));
+                    can_grasp=lookup->reachable(exact);
+                    const ArmPoint gap(settings.at("track_back_mm").get<double>(),settings.at("track_left_mm").get<double>(),
+                                       settings.at("track_up_mm").get<double>());
+                    const auto target=lookup->trackingPoint(exact.target_camera.value_or(current.tag),gap);
+                    if (exact.target_camera) solution=lookup->query(target,yaw,exact.offset?exact.offset:seed,ArmPoint(0,0,0));
+                    const auto high=[min_height](const ArmLookupResult& r){
+                        return r.uvh && (*r.uvh)[2]>=min_height;
+                    };
+                    blocked=!high(exact)||!high(solution);
+                    if (blocked) {
+                        visible=can_grasp=false;
+                        solution.ticks.reset();
+                        next["target_uvh_mm"]=asJson(solution.uvh);
+                    } else if (!lookup->reachable(solution)) {
+                        limited=true;
+                        if (!last_request||cv::norm(*last_request-target)>2.) {
+                            const auto prior=boundary.target_camera;
+                            boundary=lookup->nearest(target,yaw,boundary,min_height);
+                            last_request=target;
+                            if (prior&&boundary.target_camera&&cv::norm(*prior-*boundary.target_camera)>1.)
+                                last_request.reset();
+                        }
+                        solution=boundary;
+                    } else {last_request.reset();boundary=solution;}
+
+                    // Count distinct camera timestamps only, never servo timer ticks.
+                    if (!history.empty()&&(current.stamp<history.back().first||current.stamp-history.back().first>=max_age)) {
+                        history.clear();stable_since=0;
+                    }
+                    if (history.empty()||current.stamp!=history.back().first)
+                        history.emplace_back(current.stamp,current.tag);
+                    while (history.size()>2&&current.stamp-history[1].first>=100*Millisecond) history.pop_front();
+                    auto dt=current.stamp-history.front().first;
+                    if (dt>=80*Millisecond&&history.size()>=3) {
+                        auto v=lookup->aligned(current.tag-history.front().second)*(1e9/dt);
+                        double h=std::hypot(v[0],v[1]),z=std::abs(v[2]);
+                        next["horizontal_mm_s"]=h;next["vertical_mm_s"]=z;
+                        slow=h<=settings.at("horizontal_mm_s").get<int>()&&z<=settings.at("vertical_mm_s").get<int>();
+                    }
                     next["lookup_ms"]=(nowNs()-begin)/1e6;
                     next["tag_xyz_mm"]=asJson(current.tag);
                     next["margin"]=current.margin;
                     next["reprojection_error_px"]=current.error;
+                }
+                lock.lock();
+                if (state!=generation) continue;
+                const auto now=nowNs();
+                visible=visible&&current.published>=resume&&now-current.stamp<max_age;
+                if (emergency!=retreat) continue;
+                if (!visible) {history.clear();last_request.reset();boundary={};}
+                if (retreat) {
+                    settings["speed"]=MaxSpeed;
+                    settings["acceleration"]=MaxAcceleration;
+                }
+                if (blocked&&drive&&level&&!height_return) {
+                    level_due=0;
+                    valid_until=0;
+                    height_return=true;
+                }
+                next["height_blocked"]=blocked;
+                if (!visible||!can_grasp||!slow) stable_since=0;
+                else if (!stable_since) stable_since=current.stamp;
+                const auto stable=stable_since?(current.stamp-stable_since)/Millisecond:0;
+                next["stable_ms"]=stable;
+                next["exact_reachable"]=visible&&can_grasp;
+                if (!frozen.ticks&&(!visible||!can_grasp)) grabbing=false;
+                const bool automatic=settings.at("auto_grasp").get<int>()&&!auto_blocked&&stable_since&&
+                    stable>=uint64_t(settings.at("stable_ms").get<int>());
+                if (drive&&verified&&level&&visible&&can_grasp&&!frozen.ticks&&!closed&&gripper_error.empty()
+                    &&lookup->gripperClose()&&(manual||automatic)) {
+                    grabbing=auto_blocked=true;
+                    frozen=exact;
+                }
+                manual=false;
+                const bool locked=frozen.ticks.has_value()&&!retreat;
+                const bool returning=locked&&return_due&&now>=return_due;
+                if (returning) {
+                    settings["speed"]=settings.at("post_speed");
+                } else if (locked) {
+                    solution=frozen;limited=false;visible=true;
+                    settings["speed"]=settings.at("grasp_speed");
+                }
+                if (visible) {
                     next["target_camera_mm"]=asJson(solution.target_camera);
                     next["target_arm_mm"]=asJson(solution.target_arm);
                     next["target_uvh_mm"]=asJson(solution.uvh);
@@ -497,10 +645,12 @@ struct ArmControl::Impl {
                     next["proposed_ticks"]=solution.ticks?json(*solution.ticks):json(nullptr);
                     next["message"]=solution.reason;
                 }
-                lock.lock();
-                if (state!=generation) continue;
-                const auto now=nowNs();
-                bool track=solution.ticks&&current.published>=resume&&now-current.stamp<max_age;
+                bool track=solution.ticks&&visible;
+                bool issued=false,at_target=false;
+                if (visible&&home) {
+                    valid_until=current.stamp+max_age;
+                    if (!level) home_due=valid_until;
+                }
                 if (drive&&verified&&level) {
                     const auto limits=lookup->servos().at(3).at("calibrated_limits").get<std::array<int,2>>();
                     if (track) {
@@ -515,7 +665,9 @@ struct ArmControl::Impl {
                             valid_until=current.stamp+max_age;
                         }
                     }
-                    const bool park=!track&&now>=std::max(resume+max_age,valid_until);
+                    const bool park=retreat||returning||blocked||(!track&&now>=std::max(resume+max_age,valid_until));
+                    if (retreat&&!level_parking) level_due=0;
+                    const bool send_home=park&&(retreat||returning||blocked||revision==consumed);
                     level_parking=park;
                     if (!park) level_home_target_sent=false;
                     if (now>=level_due) {
@@ -523,16 +675,16 @@ struct ArmControl::Impl {
                         const int step=std::min(MaxWaypointStep,int(speed*LevelPeriod/(1000*Millisecond)));
                         const auto period=uint64_t(step)*1000*Millisecond/speed;
                         level_due=(now-level_due<period?level_due:now)+period;
-                        if (!level_command&&(track||(park&&revision==consumed))) {
+                        if (!level_command&&(track||send_home)) {
                             for (size_t i=0;i<ArmPose{}.size();++i) bus->prepareAxis(int(i)+1,lookup->servos().at(i));
                             level_command=bus->homePositions();
                             if (std::any_of(level_command->begin(),level_command->end(),[](int q){return q>4095;}))
                                 throw std::runtime_error("机械臂初始位置超出舵机单圈范围");
                         }
                         level_message.clear();
-                        const bool fresh_target=track&&nowNs()-current.stamp<max_age;
-                        if (level_command&&(fresh_target||(park&&revision==consumed))) {
-                            const auto ticks=fresh_target?*solution.ticks:*home;
+                        const bool fresh_target=track&&(locked||nowNs()-current.stamp<max_age);
+                        if (level_command&&(fresh_target||send_home)) {
+                            const auto ticks=fresh_target?*solution.ticks:(returning?return_pose:*home);
                             const ArmPose target{ticks[0],ticks[1],ticks[2],level->wrist(ticks[1],ticks[2]),lookup->fixed()[0]};
                             const auto waypoint=armLevelStep(*level,*level_command,target,limits,step);
                             if (!waypoint) level_message="无法在腕部行程内保持末端水平";
@@ -549,11 +701,15 @@ struct ArmControl::Impl {
                                         ready_to_write_ms.reset();frame_to_write_ms.reset();seed.reset();
                                     } else {
                                         seed=solution.offset;
-                                        ready_to_write_ms=(written-current.published)/1e6;
-                                        frame_to_write_ms=(written-current.stamp)/1e6;
+                                        if(current.frame) {
+                                            ready_to_write_ms=(written-current.published)/1e6;
+                                            frame_to_write_ms=(written-current.stamp)/1e6;
+                                        }
                                     }
                                 } else ++busy;
                             }
+                            issued=fresh_target&&waypoint&&level_sent&&*level_command==*waypoint;
+                            at_target=issued&&*level_command==target;
                             if (park) level_home_target_sent=level_sent&&*level_command==target;
                         }
                     }
@@ -567,13 +723,13 @@ struct ArmControl::Impl {
                                         !home&&!gripper_commanded);
                     if (bus->trySend(frame)) {
                         const auto written=nowNs();
-                        ++tx;applied=solution.ticks;sent=true;homing.reset();
+                        issued=true;++tx;applied=solution.ticks;sent=true;homing.reset();
                         yaw=(*solution.ticks)[0];seed=solution.offset;
                         ready_to_write_ms=(written-current.published)/1e6;
                         frame_to_write_ms=(written-current.stamp)/1e6;
                         next["message"]="正在开环追踪";
                     } else {++busy;next["message"]="串口发送队列忙，跳过本帧";}
-                } else if (drive&&verified&&home) {
+                } else if (drive&&verified&&home&&!visible) {
                     if (homing) {
                         if (home_due&&now>=home_due&&revision==consumed) {
                             homing->update(bus->homePositions());
@@ -608,6 +764,53 @@ struct ArmControl::Impl {
                 } else if (!drive&&solution.ticks) {
                     yaw=(*solution.ticks)[0];seed=solution.offset;
                 }
+                if (retreat&&open_pending) {
+                    open_pending=false;
+                    try {
+                        auto goal=lookup->gripperOpen();
+                        if (!goal) throw std::runtime_error("工作流缺少松开位置");
+                        bus->moveGripper(*goal,false,open_sent);
+                        gripper_error.clear();
+                    } catch (const std::exception& e) {
+                        gripper_error=std::string("急停开爪未确认，继续回程。")+e.what();
+                    }
+                }
+                if (grabbing&&!closed&&issued&&locked) {
+                    try {
+                        bus->prepareAxis(GripperId,lookup->servos().at(GripperId-1));
+                        if (!emergency) {
+                            bus->moveGripper(*lookup->gripperClose(),true);
+                            closed=gripper_commanded=auto_blocked=true;
+                        }
+                    } catch (const std::exception& e) {
+                        // A failed close may already have reached ID 6. Keep release available.
+                        grabbing=false;return_due=nowNs();
+                        auto_blocked=gripper_commanded=true;
+                        gripper_error=std::string("收紧未确认，请点击松开。")+e.what();
+                    }
+                }
+                next["boundary"]=limited;
+                if (drive&&visible) {
+                    if (grabbing&&closed) next["message"]="精确跟踪 · 夹爪收紧指令已确认";
+                    else if (grabbing) next["message"]="正在伸向精确位置";
+                    else if (limited) next["message"]=track?"目标越界，跟踪最近可达点":"目标越界，保持上次指令";
+                    else if (!can_grasp) next["message"]="保持跟踪距离 · 精确点不可达";
+                }
+                if (locked) {
+                    if (!return_due&&at_target&&closed)
+                        return_due=nowNs()+uint64_t(settings.at("post_wait_ms").get<int>())*Millisecond;
+                    next["exact_reachable"]=false;
+                    next["post_state"]=returning?(level_home_target_sent?"done":"returning"):(return_due?"holding":"extending");
+                    next["message"]=returning?(level_home_target_sent?"已下发抓取后姿态，跟踪锁定":"正在水平返回设定姿态"):
+                        (return_due?"精确点指令已发送，停留中":"抓取点已锁定，正在伸出");
+                    if (return_due>now) next["remaining_ms"]=(return_due-now)/Millisecond;
+                }
+                if (blocked) {
+                    if (level_home_target_sent) height_return=false;
+                    next["message"]="高度保护（下限 "+std::to_string(min_height)+" mm）"+
+                        (!drive?" · 已禁止跟踪":level_home_target_sent?" · 已发送原点指令":" · 正在水平回原点");
+                }
+                if (retreat) next["message"]=level_home_target_sent?"急停锁定 · 已发送原点指令":"急停锁定 · 正在水平回程";
                 result=std::move(next);
             } catch (const std::exception& e) {
                 if (!lock.owns_lock()) lock.lock();
@@ -648,9 +851,43 @@ void ArmControl::enable(bool value) {
     if (value&&(!d.model||!d.calibrated||d.quit)) throw std::runtime_error("请导入工作流并启动已标定相机");
     if (value&&!availablePort(d.config.at("serial_device"),d.mavlink)) throw std::runtime_error("所选机械臂串口不可用");
     if (d.enabled==value) return;
+    if (value&&d.model->levelModel()) d.return_pose=d.model->returnPose(d.config);
     d.enabled=value;
     d.serial_error.clear();
     d.reset();
+}
+
+void ArmControl::checkReturn(const json& config) const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (config.at("post_custom").get<int>()) {
+        if (!impl_->model) throw std::runtime_error("请先导入工作流");
+        impl_->model->returnPose(config);
+    }
+}
+
+void ArmControl::emergencyHome() {
+    auto& d=*impl_;
+    std::lock_guard<std::mutex> lock(d.mutex);
+    if (!d.enabled||!d.model||!d.model->levelModel()||!d.model->homeTicks())
+        throw std::runtime_error("请在水平跟踪启用时使用急停回程");
+    d.frozen={};d.return_due=0;
+    d.emergency=d.auto_blocked=d.gripper_commanded=true;
+    d.manual=d.grabbing=d.closed=false;
+    d.level_parking=d.level_home_target_sent=false;
+    d.result={{"message","急停锁定 · 正在开爪回程"}};
+    ++d.revision;d.changed.notify_one();
+    d.open_pending=true;d.open_sent=false;
+    if (d.verified&&d.bus) {
+        try {
+            const auto goal=d.model->gripperOpen();
+            if (!goal) throw std::runtime_error("工作流缺少松开位置");
+            d.bus->openImmediately(*goal);
+            d.open_sent=true;
+            d.gripper_error.clear();
+        } catch (const std::exception& e) {
+            d.gripper_error=std::string("急停开爪未确认，继续回程。")+e.what();
+        }
+    }
 }
 
 int ArmControl::moveGripper(bool close) {
@@ -659,11 +896,28 @@ int ArmControl::moveGripper(bool close) {
     const auto target=d.model?(close?d.model->gripperClose():d.model->gripperOpen()):std::nullopt;
     if (!target) throw std::runtime_error(close?"请导入包含夹爪零位的工作流":"请导入包含夹爪松开位置的工作流");
     if (!d.enabled||!d.verified||!d.bus) throw std::runtime_error("请先启动追踪并等待串口核对完成");
-    d.bus->prepareAxis(GripperId,d.model->servos().at(GripperId-1));
-    d.gripper_commanded=true;
-    try {d.bus->moveGripper(*target,close);}
-    catch (const std::exception& e) {
-        throw std::runtime_error(std::string(close?"夹爪收紧指令未确认。":"夹爪松开指令未确认。")+e.what());
+    if (close) {
+        const auto stamp=d.result.value("frame_stamp_ns",uint64_t(0));
+        if (d.frozen.ticks) throw std::runtime_error("本轮已抓取，请停止后重新启动跟踪");
+        if (d.emergency) throw std::runtime_error("急停已锁定");
+        if (d.closed||d.grabbing||!d.gripper_error.empty()) throw std::runtime_error("已触发抓取，请先松开");
+        if (!d.result.value("exact_reachable",false)||!d.latest.matches||
+            nowNs()-stamp>=uint64_t(d.config.at("max_age_ms").get<int>())*Millisecond)
+            throw std::runtime_error("目标已丢失或精确位置不可达");
+        d.manual=true;++d.revision;d.changed.notify_one();
+        return *target;
+    }
+    d.manual=d.grabbing=false;
+    if (d.frozen.ticks&&!d.return_due) d.return_due=nowNs();
+    d.auto_blocked=d.gripper_commanded=true;
+    d.closed=false;
+    ++d.revision;d.changed.notify_one();
+    try {
+        d.bus->moveGripper(*target,false);
+        d.gripper_error.clear();
+    } catch (const std::exception& e) {
+        d.gripper_error=std::string("松开未确认，可重试。")+e.what();
+        throw std::runtime_error(d.gripper_error);
     }
     return *target;
 }
@@ -727,6 +981,10 @@ json ArmControl::status() const {
         else if (!d.serial_error.empty()) result["message"]=d.serial_error;
         else if (!result.contains("message"))
             result["message"]=d.model?"等待视觉目标":"请导入 Windows 机械臂工作流";
+        result["emergency"]=d.emergency;
+        result["grabbing"]=d.grabbing;
+        result["close_confirmed"]=d.closed;
+        result["auto_armed"]=d.enabled&&!d.auto_blocked&&d.config.at("auto_grasp").get<int>()!=0;
         result["enabled"]=d.enabled;
         result["serial_verified"]=d.verified;
         result["home_available"]=home_available;
@@ -737,7 +995,8 @@ json ArmControl::status() const {
         result["home_reached"]=d.homing&&d.homing->reached;
         result["home_actual_ticks"]=d.homing?json(d.homing->actual):json(nullptr);
         const bool gripper_online=d.enabled&&d.verified&&d.model;
-        result["gripper_ready"]=gripper_online&&d.model->gripperClose().has_value();
+        result["gripper_error"]=d.gripper_error;
+        result["gripper_ready"]=gripper_online&&!d.frozen.ticks&&!d.emergency&&d.gripper_error.empty()&&d.model->gripperClose().has_value();
         result["gripper_release_ready"]=gripper_online&&d.model->gripperOpen().has_value();
         result["serial_error"]=d.serial_error;
         result["import_error"]=d.import_error;

@@ -1,16 +1,29 @@
 # 相机与机械臂标定归档
 
+## 2026-12-17 · 32.100
+
+| 文件 | 内容 |
+| --- | --- |
+| [camera.json](board-32.100/camera.json) | 1280×1024 相机内参和畸变系数，主点约为 (619.01, 516.02) px |
+| [arm-state/](board-32.100/arm-state/) | 实例目录、关节端点、原点、水平参考、125 个静态点、3196 个自动采样点、5 片共 25 个 Yaw 样本、平面模型和视觉对齐数据 |
+| [arm-runtime.json](board-32.100/arm-runtime.json) | 板端运行反向表，底座标定范围为 813–3290 ticks |
+| [arm-settings.json](board-32.100/arm-settings.json) | 运行参数快照，包含精确点偏移、跟踪距离、高度下限、速度门限及抓取后行为 |
+
+恢复时使用同一目录的文件。先按下文恢复工作台和运行表，再在跟踪已停止的状态下核对串口、限位与现场安装。可将 `arm-settings.json` 的内容作为 `POST /api/arm/config` 的 JSON 请求体，保留其他系统配置。归档未包含 SSH 凭据、动捕连接地址配置或完整飞控配置。
+
+## 历史归档
+
 [board-31.147/](board-31.147/) 保存 2026-12-11 从 Orange Pi 192.168.31.147 读取的标定数据。[chessboard/](chessboard/) 保存 Windows 棋盘格 GUI 导出的 JSON、OpenCV YAML 和 TXT 报告，沿用原始会话目录和文件名。GUI 和采样照片存放在独立的本机工作目录。
 
 | 标定文件 | 用途 |
 | --- | --- |
-| [board-31.147/camera.json](board-31.147/camera.json) | 正在使用的 1280×720 相机内参和五项畸变系数。它与 `chessboard_calibration_20261123_180025.json` 的相机参数一致 |
+| [board-31.147/camera.json](board-31.147/camera.json) | 历史版本的 1280×720 相机内参和五项畸变系数。它与 `chessboard_calibration_20261123_180025.json` 的相机参数一致 |
 | [board-31.147/arm-state/](board-31.147/arm-state/) | SO-ARM101 关节端点、静态采样、平面反向表、补点、自动采样、yaw 切片和视觉对齐，以及实例索引 |
-| [board-31.147/arm-runtime.json](board-31.147/arm-runtime.json) | 主服务当前使用的机械臂追踪查表数据 |
+| [board-31.147/arm-runtime.json](board-31.147/arm-runtime.json) | 2026-12-11 的机械臂追踪查表数据 |
 
 ## 相机内参导入
 
-在 Web UI 的「相机与检测」选择「导入标定文件」，选中对应的 JSON 并保存。板卡快照对应 1280×720、YUY2、请求 120 FPS。按实际相机确认采集格式和帧率。相机、镜头、分辨率、裁剪或对焦设置变化后，使用对应内参或重新标定。新标定可用 [棋盘格脚本](../deploy/python-web.md#棋盘格标定) 或 Windows 棋盘格 GUI 导出。
+在 Web UI 的「相机与检测」选择「导入标定文件」，选中对应的 JSON 并保存。按归档版本匹配分辨率。按实际相机确认采集格式和帧率。相机、镜头、分辨率、裁剪或对焦设置变化后，使用对应内参或重新标定。新标定可用 [棋盘格脚本](../deploy/python-web.md#棋盘格标定) 或 Windows 棋盘格 GUI 导出。
 
 ## 机械臂标定恢复
 

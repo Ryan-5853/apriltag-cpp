@@ -100,8 +100,8 @@ int main(int argc,char** argv) {
             "ffff060a0329fee1090000600972",
             "Grasp must send a unicast position write to ID 6 with the maximum motion profile");
         require(hex(armGripperGoal(2620,false))==
-            "ffff060a03290a3c0a00002c0146",
-            "Release must send a unicast position write to ID 6 with the manual motion profile");
+            "ffff060a0329fe3c0a0000600916",
+            "Release must send a unicast position write to ID 6 with the maximum motion profile");
         require(hex(armGoals(ticks,fixed,300,50,false))==
             "fffffe2c8329070132e80300002c010232b00400002c010332140500002c010432aa0500002c010532f50700002c01d5"
             "fffffe0e8328010101020103010401050133",
@@ -135,6 +135,23 @@ int main(int argc,char** argv) {
         const auto extension=armLevelStep(board_level,*wrist_command,{1080,1200,2900,2007,2037},{1019,2961},20);
         require(extension&&(*extension)[1]!=resting[1]&&board_level.errorTicks(*extension)==0,
                 "The previous command must advance tracking despite the measured resting wrist offset");
+        if (argc==2) {
+            const auto data=json::parse(readFile(argv[1]));
+            ArmLookup table(data);
+            const auto center=point(data.at("center"));
+            cv::Matx33d rotation;
+            for(int i=0;i<3;++i) for(int j=0;j<3;++j) rotation(i,j)=data.at("rotation").at(i).at(j);
+            const auto expected=center+rotation.t()*ArmPoint(100.,0.,0.);
+            for(double sign:{-1.,1.}) {
+                const auto tag=center+rotation.t()*ArmPoint(0.,sign*150.,sign*32.);
+                const auto result=table.query(tag,{},{},ArmPoint(50.,sign*90.,sign*32.));
+                require(result.target_camera && cv::norm(*result.target_camera-expected)<1e-6,"Inverse aircraft offset");
+            }
+            const auto same=table.query(center,{},{},ArmPoint(0.,0.,0.));
+            require(same.target_camera && cv::norm(*same.target_camera-center)<1e-9,"Zero offset");
+            require(!table.query(center,{},{},ArmPoint(50.,0.,0.)).target_camera,"Below minimum radius");
+            std::cout<<"Aircraft offset tests passed\n";
+        }
         if (argc==5&&std::string(argv[1])=="--pty")
             serialTest(argv[2],argv[3],json::parse(argv[4]));
         if (argc==3) {

@@ -394,6 +394,7 @@ int runWeb(Shared& shared,const std::string& runtime,const std::string& web,cons
     server.Post("/api/arm/config",command("arm_config"));
     server.Post("/api/arm/clear",command("arm_clear"));
     server.Post("/api/arm/start",command("arm_start"));server.Post("/api/arm/stop",command("arm_stop"));
+    server.Post("/api/arm/emergency",command("arm_emergency"));
     server.Post("/api/arm/grasp",command("arm_grasp"));
     server.Post("/api/arm/release",command("arm_release"));
     server.Post("/api/performance/start",command("test_start"));server.Post("/api/performance/stop",command("test_stop"));

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>AprilTag 空间定位</title>
   <link rel="stylesheet" href="/static/style.css?v=localperf1">
-  <link rel="stylesheet" href="/static/arm.css?v=1">
+  <link rel="stylesheet" href="/static/arm.css?v=2">
   <link rel="stylesheet" href="/static/arm-calibration.css">
 </head>
 <body>
@@ -25,12 +25,37 @@
 
   <nav class="tabs" aria-label="工作区" role="tablist">
     <button id="tab-overview" type="button" role="tab" aria-controls="panel-overview" aria-selected="true">运行总览</button>
+    <button id="tab-post-grasp" type="button" role="tab" aria-controls="panel-post-grasp" aria-selected="false" tabindex="-1">抓取后行为</button>
     <button id="tab-camera" type="button" role="tab" aria-controls="panel-camera" aria-selected="false" tabindex="-1">相机与检测</button>
     <button id="tab-control" type="button" role="tab" aria-controls="panel-control" aria-selected="false" tabindex="-1">位置闭环</button>
     <button id="tab-diagnostics" type="button" role="tab" aria-controls="panel-diagnostics" aria-selected="false" tabindex="-1">诊断与日志</button>
     <button id="tab-arm-calibration" type="button" role="tab" aria-controls="panel-arm-calibration" aria-selected="false" tabindex="-1">机械臂标定</button>
   </nav>
 
+  <aside id="armAbortBar" hidden>
+    <span id="abortStatus" role="status"></span>
+    <button id="armEmergency" type="button">急停 · 开爪并回原点</button>
+  </aside>
+  <section class="workspace" id="panel-post-grasp" role="tabpanel" aria-labelledby="tab-post-grasp" hidden>
+    <section class="panel">
+      <h2>抓取后行为</h2>
+      <p>手动与自动抓取都锁定触发时的精确点。发送最后一步伸出指令后开始计时，停留结束后保持夹紧，水平返回设定姿态。</p>
+      <form id="postForm">
+        <fieldset class="arm-fields" disabled>
+          <label>停留时间 / ms<input name="post_wait_ms" type="number" min="0" max="60000" required></label>
+          <label>回程速度 / ticks/s<input name="post_speed" type="number" min="100" max="2400" required></label>
+          <label>返回姿态<select name="post_custom"><option value="0">标定原点</option><option value="1">自定义水平姿态</option></select></label>
+          <label>U / mm<input name="post_u_mm" type="number" min="-3000" max="3000" step="any" required></label>
+          <label>V / mm<input name="post_v_mm" type="number" min="-3000" max="3000" step="any" required></label>
+          <label>H / mm<input name="post_h_mm" type="number" min="0" max="3000" step="any" required></label>
+          <button type="submit">保存抓取后参数</button>
+        </fieldset>
+      </form>
+      <p class="hint">自定义姿态使用总览中的查表空间 U / V / H，腕部自动调平。保存时检查可达性，不移动机械臂。</p>
+      <p class="hint">返回后不再跟随 Tag。再次跟踪请先停止发送，再开始跟踪。急停会跳过停留和自定义姿态，以最高速度开爪并水平回原点。</p>
+      <p id="postFeedback" role="status"></p>
+    </section>
+  </section>
   <section class="workspace" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
     <div class="metrics" aria-label="定位指标">
       <div><span>检测目标</span><strong id="count">—</strong></div>
@@ -59,6 +84,8 @@
         <div>
           <p id="armState" class="feedback" role="status">等待读取机械臂状态</p>
           <dl class="arm-readings">
+            <dt>水平 / 垂直速度 · mm/s</dt><dd id="armVelocity">—</dd>
+            <dt>抓取模式 / 已稳定</dt><dd id="armMode">—</dd>
             <dt>原始 Tag XYZ / mm</dt><dd id="armTag">—</dd>
             <dt>追踪目标光学 XYZ / mm</dt><dd id="armOptical">—</dd>
             <dt>查表空间 U / V / H / mm</dt><dd id="armTarget">—</dd>
@@ -69,30 +96,45 @@
             <dt>串口 / 已发送</dt><dd id="armPortStatus">—</dd>
           </dl>
           <div class="actions">
-            <button id="armStart" type="button" disabled>开始追踪</button>
+            <button id="armStart" type="button" disabled>开始跟踪</button>
             <button id="armStop" class="secondary" type="button" disabled>停止发送</button>
-            <button id="armGrasp" type="button" aria-describedby="armGraspFeedback" disabled>自动捕获</button>
-            <button id="armRelease" class="secondary" type="button" aria-describedby="armGraspFeedback" disabled>松开</button>
+            <button id="armGrasp" type="button" aria-describedby="armGraspFeedback" disabled>手动抓取</button>
+            <button id="armRelease" class="secondary" type="button" aria-describedby="armGraspFeedback" disabled>快速松开</button>
           </div>
           <p id="armGraspFeedback" class="feedback" role="status">等待读取夹爪状态</p>
+          <p class="hint">精确点或跟踪点 H 低于 <strong id="armMinHeight">—</strong> mm 时立即水平回原点。<a href="#post-grasp" data-tab-link>抓取后行为</a></p>
           <p id="armHomeHint" class="hint">停止发送时，舵机保持最后收到的目标和扭矩状态。</p>
           <details id="armSettings">
-            <summary>工作流与追踪参数</summary>
+            <summary>跟踪距离、自动抓取与工作流</summary>
             <div class="arm-import">
               <label>Windows 工作流 JSON<input type="file" id="armFile" accept=".json,application/json"></label>
               <button id="armImport" class="secondary" type="button" disabled>导入工作流</button>
               <button id="armClear" class="secondary" type="button" disabled>清除工作流</button>
             </div>
             <p id="armWorkflow" class="hint">尚未导入工作流</p>
+            <p class="hint">精确点沿用臂端到飞机的标定。跟踪时从精确点向旋转中心水平退让，可叠加左右和高度偏移。抓取时撤销这三项偏移并收紧夹爪。</p>
+            <p class="hint">自动抓取要求精确点可达，且两项速度连续达标。每次启动最多自动抓取一次，抓取后停止跟随，下一轮请停止并重新启动。开始前请确认夹爪已张开。</p>
             <form id="armForm">
               <fieldset class="arm-fields" disabled>
+                <label>回原点高度下限 H / mm<input name="min_height_mm" type="number" min="0" max="3000" step="1" required></label>
+                <label>跟踪后退 / mm<input name="track_back_mm" type="number" min="0" max="500" step="any" required></label>
+                <label>跟踪左正右负 / mm<input name="track_left_mm" type="number" min="-500" max="500" step="any" required></label>
+                <label>跟踪上正下负 / mm<input name="track_up_mm" type="number" min="-500" max="500" step="any" required></label>
+                <label>水平速度上限 / mm/s<input name="horizontal_mm_s" type="number" min="0" max="10000" step="1" required></label>
+                <label>垂直速度上限 / mm/s<input name="vertical_mm_s" type="number" min="0" max="10000" step="1" required></label>
+                <label>连续达标 / ms<input name="stable_ms" type="number" min="0" max="5000" step="1" required></label>
+                <label>抓取速度 / ticks/s<input name="grasp_speed" type="number" min="100" max="2400" step="1" required></label>
+                <label>自动抓取<select name="auto_grasp"><option value="0">关闭 · 仅手动</option><option value="1">启用 · 速度达标后抓取</option></select></label>
                 <label>串口<select name="serial_device" required></select></label>
                 <label>波特率 / bit/s<input name="serial_baud" type="number" min="38400" max="3000000" step="1" required></label>
                 <label>目标 Tag ID<input name="target_tag_id" type="number" min="0" max="586" step="1" required></label>
-                <label>速度 / ticks/s<input name="speed" type="number" min="100" max="2400" step="1" required></label>
+                <label>跟踪速度 / ticks/s<input name="speed" type="number" min="100" max="2400" step="1" required></label>
                 <label>加速度<input name="acceleration" type="number" min="1" max="254" step="1" required></label>
                 <label>最大帧龄 / ms<input name="max_age_ms" type="number" min="10" max="250" step="1" required></label>
                 <label>最小决策裕量<input name="min_margin" type="number" min="0" max="255" step="1" required></label>
+                <label>臂端到飞机 · 外伸 mm<input name="extension_mm" type="number" min="0" step="any" required></label>
+                <label>俯视左正右负 °<input name="extension_deg" type="number" min="-180" max="180" step="any" required></label>
+                <label>Z 上正下负 mm<input name="extension_z_mm" type="number" step="any" required></label>
                 <button class="secondary" type="submit">保存参数</button>
               </fieldset>
             </form>
@@ -361,7 +403,7 @@
 <script src="/static/settings.js?v=roi1"></script>
 <script src="/static/app.js?v=localperf2"></script>
 <script src="/static/performance.js?v=workspace1"></script>
-<script src="/static/arm.js?v=8"></script>
+<script src="/static/arm.js?v=12"></script>
 <script src="/static/arm-calibration.js"></script>
 </body>
 </html>

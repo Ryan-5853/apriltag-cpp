@@ -11,3 +11,18 @@
 /.shared-recovery-backup.*/
 /arm/calibration/mocap-settings.json
 *.tar.gz
+
+# 板端现场生成的运行表另存到仓库根目录 calibration/ 下。
+/arm-runtime.json
+/arm-runtime.json.*
+/arm-import-*/
+/arm/calibration/.workflows/
+/arm/calibration/spatial.*.json
+/arm/calibration/calibration*.json
+
+# 本机编译和虚拟串口回归产物
+/track_test
+/sweep_test
+/*.o
+/core
+/core.*

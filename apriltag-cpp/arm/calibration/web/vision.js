@@ -273,16 +273,30 @@
       !status.source_ready ? '等待配置 tag 识别接口' : '等待视觉配对';
     get('fields').disabled = busy || !status.ready;
     const poseSource = get('pose-source').value;
-    const sourceChanged = status.settings && (status.settings.pose_source ?? 'saved') !== poseSource;
+    const manualEnd = get('manual-end').checked;
+    get('end-help').hidden = !manualEnd || get('manual-end').closest('label').hidden;
+    const endText = (ticks) => ticks?.map(t => t ?? '—').join(' / ') ?? '—';
+    get('end-info').textContent = `腕旋转 / 夹爪当前回读 ${endText(status.current_end_ticks)} ticks` +
+      (status.end_ticks ? ` · 本轮基准 ${endText(status.end_ticks)} ticks` : '');
+    const canTranslate = poseSource === 'mocap' && status.origin_shift_mm != null;
+    const sourceChanged = status.settings && (Boolean(status.settings.manual_end) !== manualEnd ||
+      (status.settings.pose_source ?? 'saved') !== poseSource);
     const mocapSupported = status.pose_sources?.includes('mocap');
     get('mocap-source').disabled = !mocapSupported;
-    get('collect').disabled = Boolean(status.model || sourceChanged || (poseSource === 'mocap' && !mocapSupported));
+    get('collect').disabled = Boolean(status.model || status.needs_restart || sourceChanged || (poseSource === 'mocap' && !mocapSupported));
     get('restart').hidden = !status.settings;
     get('restart').disabled = poseSource === 'mocap' && !mocapSupported;
     get('tolerance-field').hidden = poseSource === 'mocap';
     get('tolerance').disabled = poseSource === 'mocap';
-    get('source-hint').textContent = sourceChanged ? '切换真值来源后，请选择重新标定。' :
-      poseSource === 'mocap' ? '每次配对使用采样前后确认稳定的实时动捕位姿。' : '';
+    get('source-hint').textContent = [
+      canTranslate ? `已自动使用最新动捕原点，与初始原点相距 ${status.origin_shift_mm.toFixed(1)} mm。` : '',
+      status.needs_restart ? '旧配对未记录角点，请选择“重新标定”。' :
+        sourceChanged ? '切换真值来源或末端模式后，请选择“重新标定”。' : '',
+    ].filter(Boolean).join(' ');
+    get('corners').textContent = [
+      `任一角点距画面边缘 ≤ ${status.edge_margin_px} px 的帧均剔除。`,
+      status.corners_px ? `最近配对角点（px）${status.corners_px.map(([x, y]) => `(${x.toFixed(1)}, ${y.toFixed(1)})`).join(' ')}` : '',
+    ].filter(Boolean).join(' ');
     get('source-hint').hidden = !get('source-hint').textContent;
     get('offset').hidden = get('auto').checked;
     offsets.forEach((input) => { input.disabled = get('auto').checked; });
@@ -294,9 +308,10 @@
     get('stop').textContent = follow ? '停止发送' : '停止并保持';
     get('follow').disabled = busy || !status.follow_ready;
     get('aircraft-stop').disabled = busy || !follow;
-    for (const field of ['tag', 'speed', 'acceleration']) get(`aircraft-${field}`).disabled = busy || Boolean(follow);
+    for (const field of ['tag', 'speed', 'acceleration','length','angle','height']) get(`aircraft-${field}`).disabled = busy || Boolean(follow);
     get('aircraft-center').textContent = format(status.aircraft_center_mm);
-    get('aircraft-offset').textContent = status.aircraft_offset_mm ? `${status.aircraft_offset_mm.toFixed(3)} mm` : '—';
+    const ext = follow?.extension ?? ['length','angle','height'].map(k => get('aircraft-' + k).valueAsNumber);
+    get('aircraft-offset').textContent = ext.every(Number.isFinite) ? `${ext[0].toFixed(3)} mm / ${ext[1]}° / ${ext[2]} mm` : '—';
     get('aircraft-position').textContent = format(follow?.tag_xyz_mm);
     get('aircraft-target').textContent = format(follow?.target_xyz_mm);
     get('aircraft-state').textContent = follow ? [follow.state,
@@ -304,22 +319,96 @@
       follow.receive_to_send_ms != null ? `收帧到下发 ${follow.receive_to_send_ms.toFixed(1)} ms` : ''].filter(Boolean).join(' · ') :
       status.aircraft_error || '取下机械臂 Tag，保留飞机 Tag。';
     const coverage = status.coverage;
-    get('progress').textContent = [status.progress, status.pairs ? `有效配对 ${status.pairs} 个` : '',
+    get('progress').textContent = [status.progress, status.pairs ?
+      `${status.needs_restart ? '旧版配对（未检查角点）' : '有效配对'} ${status.pairs} 个` : '',
       coverage ? `yaw 覆盖 ${coverage.covered_slices}/${coverage.required_slices} 片 · 离平面 RMS ${coverage.spread_mm.toFixed(1)} mm` : '',
       status.history_skipped ? `跳过历史不可用位姿 ${status.history_skipped} 个` : '',
+      status.edge_skipped ? `角点贴边跳过 ${status.edge_skipped} 个位置` : '',
       status.rejected_pairs ? `隔离离群配对 ${status.rejected_pairs} 个` : '']
       .filter(Boolean).join(' · ');
     get('error').textContent = error || status.error || '';
     get('error').hidden = !get('error').textContent;
     const model = status.model;
-    const kinds = { rigid: '刚体', similarity: '统一尺度', quadratic_depth: '二次深度' };
+    const kinds = { rigid: '刚体', similarity: '统一尺度', quadratic_depth: '二次深度', mocap_pose: '动捕姿态与四角点联合' };
     const modelSource = model?.pose_source === 'mocap' ? '实时动捕真值' : '已存标定位姿';
     get('model').textContent = model ? `${model.frame_id} · ${modelSource} · ${kinds[model.kind] || '刚体'} · 拟合 RMS ${model.rms_mm.toFixed(2)} mm · 最大误差 ${model.max_error_mm.toFixed(2)} mm` : '';
     const validation = Object.entries(status.validation ?? {}).map(([kind, score]) => score.error ?
       `${kinds[kind]} ${score.error}` : `${kinds[kind]} RMS ${score.rms_mm.toFixed(1)} / 最大 ${score.max_error_mm.toFixed(1)} mm`);
-    get('validation').textContent = validation.length ? `空间留出验证 · ${validation.join(' · ')}` : '';
+    const stamp = JSON.stringify(status.validation);
+    if (stamp !== trendData) {
+      trendData = stamp;
+      const select = get('trend-kind');
+      const prior = select.value;
+      const keys = Object.keys(kinds).filter(key => status.validation?.[key]?.trends);
+      get('trends').hidden = !keys.length;
+      select.replaceChildren(...keys.map(key => new Option(kinds[key],key)));
+      select.value = keys.includes(prior) ? prior : keys.at(-1) || '';
+      renderTrends();
+    }
+    const joint = status.validation?.mocap_pose;
+    if (joint?.tag_offset_body_mm) {
+      validation.push('联合拟合角点射线残差 RMS '+joint.corner_rms_mm.toFixed(2)+' mm，安装偏移估计 ('+
+        joint.tag_offset_body_mm.map(v => v.toFixed(2)).join(', ')+') mm');
+    }
+    get('validation').textContent = validation.length ?
+      `${status.needs_restart ? '旧版记录 · ' : ''}空间留出验证 · ${validation.join(' · ')}` : '';
     renderTracking();
   }
+
+  let trendData;
+  const trendAxes = {depth:'相机深度 mm', u:'画面横坐标 px', v:'画面纵坐标 px',
+    radius:'距主点半径 px', pitch:'相对原点俯仰 °'};
+  function renderTrends() {
+    const score = status.validation?.[get('trend-kind').value];
+    const axis = get('trend-axis');
+    for (const option of axis.options) option.disabled = !score?.trends?.[option.value];
+    if (!score?.trends?.[axis.value]) axis.value = Object.keys(score?.trends || {})[0] || '';
+    const bins = score?.trends?.[axis.value] || [];
+    const chart = get('trend-chart');
+    const ctx = chart.getContext('2d');
+    ctx.clearRect(0, 0, chart.width, chart.height);
+    const rows = get('trend-body');
+    rows.replaceChildren();
+    if (!bins.length) return;
+    const peak = Math.max(1, Math.ceil(Math.max(...bins.map(b => b.rms || 0))));
+    const colors = ['#fbad5c','#67d9b1','#7dbbff','#f2f6fc'];
+    ctx.font = '17px sans-serif';
+    ctx.textAlign = 'right';
+    for (const value of [peak, 0, -peak]) {
+      const y = 110 - value / peak * 94;
+      ctx.fillStyle = '#aabacc';
+      ctx.fillText(value, 40, y+6);
+      ctx.fillStyle = value ? '#344453' : '#728292';
+      ctx.fillRect(48, y, 548, 1);
+    }
+    const x = i => 48 + (i+.5)*548/bins.length;
+    bins.forEach((b,i) => {
+      const tr = rows.insertRow();
+      const values = [b.lo.toFixed(1)+'–'+b.hi.toFixed(1), b.n,
+        ...(b.n ? [...b.bias,b.rms].map(v => v.toFixed(2)) : ['—','—','—','—'])];
+      values.forEach(v => { tr.insertCell().textContent = v; });
+      if (b.n < 4) tr.style.opacity = '.65';
+      ctx.fillStyle = '#c6d4df';
+      ctx.textAlign = 'center';
+      ctx.fillText(((b.lo+b.hi)/2).toFixed(1), x(i), 234);
+    });
+    colors.forEach((color,k) => {
+      let prev;
+      bins.forEach((b,i) => {
+        if (!b.n) { prev = null; return; }
+        const y = 110 - (k === 3 ? b.rms : b.bias[k])/peak * 94;
+        ctx.strokeStyle = ctx.fillStyle = color;
+        ctx.lineWidth = 2.5;
+        if (prev) {
+          ctx.beginPath(); ctx.moveTo(...prev); ctx.lineTo(x(i),y); ctx.stroke();
+        }
+        ctx.beginPath(); ctx.arc(x(i),y,4,0,2*Math.PI); ctx.fill();
+        prev = [x(i),y];
+      });
+    });
+  }
+  for (const field of ['trend-axis','trend-kind']) get(field).onchange = renderTrends;
+  for (const [key,label] of Object.entries(trendAxes)) get('trend-axis').add(new Option(label,key));
 
   async function refresh() {
     const current = revision;
@@ -335,9 +424,10 @@
     if (!initialized) {
       initialized = true;
       const values = status.settings;
+      get('manual-end').checked = Boolean(values?.manual_end);
       if (values) {
         get('tag').value = values.tag_id;
-        get('count').value = status.model ? values.pairs : Math.max(values.pairs, 24);
+        get('count').value = status.model ? values.pairs : (values.pairs === 24 ? 96 : values.pairs);
         get('radius').value = values.step_mm;
         get('pose-source').value = values.pose_source ?? 'saved';
         get('tolerance').value = values.reference_tolerance_ticks ?? 48;
@@ -366,6 +456,7 @@
 
   get('auto').onchange = render;
   get('pose-source').onchange = render;
+  get('manual-end').onchange = render;
   get('calibration').onsubmit = (event) => {
     event.preventDefault();
     perform(() => request('vision/collect', {
@@ -373,6 +464,7 @@
       tag_id: get('tag').valueAsNumber, pairs: get('count').valueAsNumber,
       step_mm: get('radius').valueAsNumber,
       pose_source: get('pose-source').value,
+      manual_end: get('manual-end').checked,
       ...(get('pose-source').value === 'saved' ? { reference_tolerance_ticks: get('tolerance').valueAsNumber } : {}),
       tag_offset_body_mm: get('auto').checked ? null : offsets.map((input) => input.valueAsNumber),
     }));
@@ -389,6 +481,8 @@
     event.preventDefault();
     perform(async () => {
       await request('vision/follow', { session: status.session, tag_id: get('aircraft-tag').valueAsNumber,
+        extension_mm: get('aircraft-length').valueAsNumber, extension_deg: get('aircraft-angle').valueAsNumber,
+        extension_z_mm: get('aircraft-height').valueAsNumber,
         speed: get('aircraft-speed').valueAsNumber, acceleration: get('aircraft-acceleration').valueAsNumber });
       lease = target = appliedTarget = queued = feedback = undefined;
       dragError = '';

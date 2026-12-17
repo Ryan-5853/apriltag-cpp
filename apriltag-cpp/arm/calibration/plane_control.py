@@ -9,12 +9,12 @@ import numpy as np
 from serial import SerialTimeoutException
 
 from arm import atomic_json
-from plane_calibration import AutomaticPlaneCalibration, calibration_settings, read_automatic, saved_summary
+from plane_calibration import AutomaticPlaneCalibration, region_settings, read_automatic, saved_summary
 from plane_domain import COVERAGE_VERSION
 from plane_inverse import PlaneInverse, fit_inverse, model_limits, valid_supplement
 from plane_thresholds import DOMAIN_KEYS, THRESHOLD_GROUPS, capture_thresholds, plane_thresholds
 from plane_motion import JointMotion, SPEED_STEP, coordinated_limits
-from sample_patch import BOUNDS, SamplePatch
+from sample_patch import BOUNDS
 from spatial import FIXED_TOLERANCE, clamp_tick
 from static_motion import active_level
 from static_spatial import AXES, FIXED_AXES, axis_bounds
@@ -78,7 +78,7 @@ class PlaneControl:
                         # The worker owns fitting while the dataset is being checkpointed.
                         if revision is not None:
                             model = json.loads(self.path.read_text(encoding='utf-8'))
-                            if (model.get('capture_last_timestamp_us') == capture['samples'][-1]['timestamp_us']
+                            if (model.get('command_space') and model.get('capture_last_timestamp_us') == capture['samples'][-1]['timestamp_us']
                                     and model['domain'].get('coverage_version') == COVERAGE_VERSION):
                                 self.inverse = PlaneInverse(model)
                     else:
@@ -117,7 +117,7 @@ class PlaneControl:
                 if dataset is not None:
                     extra = dataset['samples'][:added]
             limits = model_limits(capture, extra + (automatic['samples'] if automatic else [])).tolist()
-            if (model.get('capture_last_timestamp_us') == timestamp
+            if (model.get('command_space') and model.get('capture_last_timestamp_us') == timestamp
                     and model['domain'].get('coverage_version') == COVERAGE_VERSION
                     and model['domain'].get('coverage_thresholds', old_coverage) == coverage_thresholds
                     and model.get('coordinate_frame') == capture['coordinate_frame']
@@ -148,7 +148,7 @@ class PlaneControl:
             else:
                 data = inverse.model
                 model = {key: data[key] for key in ('plane', 'domain', 'coordinate_frame', 'capture_last_timestamp_us')}
-                model.update(points_uv_mm=inverse.points.tolist(), samples_uv_mm=data['projected_samples_uv_mm'],
+                model.update(report=data.get('report'), points_uv_mm=inverse.points.tolist(), samples_uv_mm=data['projected_samples_uv_mm'],
                              supplemental_uv_mm=[row['uv_mm'] for row in data['sources'] if row.get('supplemental')],
                              supplement_last_timestamp_us=data.get('supplement_last_timestamp_us'),
                              automatic_revision=data.get('automatic_revision'))
@@ -184,12 +184,8 @@ class PlaneControl:
             return self.spatial.data, inverse
 
     def supplement(self, body):
-        with self.condition, self.spatial.lock:
-            inverse = self.load_model()
-            if inverse is None:
-                raise ValueError(self.model_error or '请先完成静态平面采样')
-            patch = SamplePatch(self.spatial, inverse, self.patch_path, self.path)
-            self.spatial.command('supplement', body, patch=patch)
+        # Older clients use this route for gap filling.
+        self.start_calibration(body, sparse=True)
 
     def calibrate(self, body):
         self.start_calibration(body)
@@ -203,26 +199,26 @@ class PlaneControl:
         if not isinstance(requested, dict):
             raise ValueError('采样门限须为对象')
         thresholds = plane_thresholds({**capture_thresholds(self.spatial.data), **requested})
-        bounds, optimize = calibration_settings({**saved, **body, 'thresholds': thresholds}, sparse=sparse)
-        return dict(bounds_uv_mm=bounds.tolist(), optimize=optimize, thresholds=thresholds)
+        merged = {**saved, **body, 'thresholds': thresholds}
+        if 'bounds_uv_mm' in body and 'regions' not in body:
+            merged.pop('regions', None)
+        return region_settings(merged, require_grid=not sparse)
 
     def settings(self, body):
         with self.spatial.lock, self.arm.lock:
             if self.arm.spatial_busy or self.token is not None or self.arm.draft:
                 raise ValueError('请先结束当前机械臂任务，再保存采样门限')
-            saved = self.sampling_settings(body)
+            saved = self.sampling_settings(body, sparse=True)
             self.spatial.save(dict(self.spatial.data, automatic_settings=saved))
             return saved
 
     def start_calibration(self, body, *, sparse=False):
         with self.spatial.lock:
             saved = self.sampling_settings(body, sparse=sparse)
-            retry = body.get('retry_stalled', False)
-            if type(retry) is not bool:
-                raise ValueError('复测本轮不可达选项须为布尔值')
             patch = AutomaticPlaneCalibration(self.spatial, np.asarray(saved['bounds_uv_mm']), saved['optimize'], self.automatic_path,
                                               self.path, self.inverse_for, self.load_legacy,
-                                              retry_stalled=retry, sparse=sparse, thresholds=saved['thresholds'])
+                                              regions=saved['regions'], sparse=sparse, thresholds=saved['thresholds'],
+                                              validate=sparse and body.get('validate') is True)
             if 'thresholds' not in body and 'thresholds' not in (self.spatial.data.get('automatic_settings') or {}):
                 saved.pop('thresholds')
             self.spatial.command('sparse' if sparse else 'calibrate', body, patch=patch,

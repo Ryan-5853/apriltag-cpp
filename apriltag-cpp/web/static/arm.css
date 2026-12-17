@@ -17,3 +17,9 @@
 @media (max-width: 850px) {
   .arm-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
+#armAbortBar:not([hidden]) { position: sticky; top: 4px; z-index: 50; display:flex; gap:10px; justify-content:flex-end; align-items:center; background:#341315; color:white; padding:8px; border-radius:9px; margin-bottom:12px; }
+#armEmergency { background:#c31723; border:2px solid white; color:white; font-weight:800; min-height:48px; flex-shrink:0; }
+#armEmergency:active { background:#830c16; }
+#panel-post-grasp .panel { max-width:820px; line-height:1.6; }
+#postForm .arm-fields { gap:18px; }

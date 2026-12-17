@@ -138,6 +138,7 @@ public:
         if (!order_.empty()) build(0,static_cast<int>(order_.size()));
     }
 
+    int yawTick(size_t index) const {return ticks_.at(index)[0];}
     Quaternion at(size_t index) const { return rotations_[index]; }
 
     std::optional<Quaternion> lookup(Ticks ticks) const {
@@ -184,6 +185,8 @@ struct ArmLookup::Data {
     Mesh<4> full;
     Mesh<3> planar;
     std::vector<ArmPoint> measured_offsets,tag_positions;
+    struct Orbit {double radius,phase,height;size_t index;};
+    std::vector<Orbit> orbits;
 
     explicit Data(const json& j)
         : meta(j.at("workspace")),servo(j.at("servo")),correction(j.at("correction")),
@@ -271,6 +274,12 @@ struct ArmLookup::Data {
         for (size_t i=0;i<full.positions.size();++i) {
             measured_offsets.push_back(rotate(full.at(i),tag_offset));
             tag_positions.push_back(full.positions[i]+measured_offsets.back());
+            // The dense planar samples share the home yaw. Sweep them
+            // continuously instead of snapping between measured slices.
+            if (std::abs(full.yawTick(i)-home)>15) continue;
+            const auto p=tag_positions.back();
+            const double x=p[0]-pivot[0],y=p[1]-pivot[1];
+            orbits.push_back({std::hypot(x,y),std::atan2(y,x)-base_yaw*Pi/180.,p[2],i});
         }
         meta["name"]=j.at("name");meta["model_frame"]=j.at("model_frame");
         meta["center_camera_mm"]=array(center);meta["aircraft_offset_mm"]=standoff;
@@ -383,15 +392,143 @@ const std::optional<ArmLevelModel>& ArmLookup::levelModel() const {return data_-
 std::optional<int> ArmLookup::gripperClose() const {return data_->gripper_close;}
 std::optional<int> ArmLookup::gripperOpen() const {return data_->gripper_open;}
 
-ArmLookupResult ArmLookup::query(ArmPoint tag,std::optional<int> yaw,std::optional<ArmPoint> seed) const {
+ArmPoint ArmLookup::aligned(ArmPoint delta) const {return data_->rotation*delta;}
+
+ArmPoint ArmLookup::trackingPoint(ArmPoint exact,ArmPoint gap) const {
+    const auto& d=*data_;
+    const auto v=aligned(exact-d.center);
+    const double r=std::hypot(v[0],v[1]);
+    const double x=r>1e-6?v[0]/r:1.,y=r>1e-6?v[1]/r:0.;
+    return exact+d.rotation.t()*ArmPoint(-gap[0]*x-gap[1]*y,-gap[0]*y+gap[1]*x,gap[2]);
+}
+
+bool ArmLookup::reachable(ArmLookupResult& result) const {
+    if (!result.ticks) return false;
+    if (const auto& level=data_->level_model) {
+        auto& t=*result.ticks;
+        t[3]=level->wrist(t[1],t[2]);
+        if (!data_->pointInLimits(t)) {
+            result.ticks.reset();
+            result.reason="目标超出水平腕部行程";
+            return false;
+        }
+    }
+    return true;
+}
+
+std::array<int,4> ArmLookup::returnPose(const json& config) const {
+    const auto& d=*data_;
+    if (!d.level_model||!d.home_ticks) throw std::runtime_error("抓取后回程需要水平标定和原点");
+    auto ticks=*d.home_ticks;
+    if (config.at("post_custom").get<int>()) {
+        const ArmPoint uvh(config.at("post_u_mm").get<double>(),config.at("post_v_mm").get<double>(),
+                           config.at("post_h_mm").get<double>());
+        const auto solution=d.solve(d.origin+d.axes.t()*uvh,d.home);
+        if (!solution||uvh[2]<config.at("min_height_mm").get<int>()||!d.pointInLimits(solution->ticks))
+            throw std::runtime_error("抓取后姿态不可达，请检查 U/V/H 和关节限位");
+        ticks=solution->ticks;
+    }
+    ticks[3]=d.level_model->wrist(ticks[1],ticks[2]);
+    if (!d.pointInLimits(ticks)) throw std::runtime_error("抓取后姿态无法保持水平");
+    return ticks;
+}
+
+// Validate every projection with the inverse model, including wrist and H.
+ArmLookupResult ArmLookup::nearest(ArmPoint target,std::optional<int> yaw,const ArmLookupResult& previous,double min_height) const {
+    const auto& d=*data_;
+    const auto desired=aligned(target)+d.origin;
+    const double heading=std::atan2(desired[1]-d.pivot[1],desired[0]-d.pivot[0]);
+    const double middle=(d.angles.front()+d.angles.back())*.5;
+    struct Candidate {double distance;ArmPoint point;size_t index;};
+    std::vector<Candidate> ranks;
+    ranks.reserve(d.orbits.size()+d.tag_positions.size());
+    auto add=[&](ArmPoint p,size_t index){
+        const auto delta=p-desired;
+        ranks.push_back({delta.dot(delta),p,index});
+    };
+    for(const auto& arc:d.orbits) {
+        if ((d.axes*(d.full.positions[arc.index]-d.origin))[2]<min_height) continue;
+        const double a=middle+std::remainder(heading-arc.phase-middle,2*Pi);
+        const double margin=std::min(.01,(d.angles.back()-d.angles.front())*.1);
+        const double theta=arc.phase+std::clamp(a,d.angles.front()+margin,d.angles.back()-margin);
+        add({d.pivot[0]+arc.radius*std::cos(theta),d.pivot[1]+arc.radius*std::sin(theta),arc.height},arc.index);
+    }
+    for(size_t i=0;i<d.tag_positions.size();++i)
+        if ((d.axes*(d.full.positions[i]-d.origin))[2]>=min_height) add(d.tag_positions[i],i);
+    auto end=ranks.begin()+std::min<size_t>(32,ranks.size());
+    std::partial_sort(ranks.begin(),end,ranks.end(),[](const auto& a,const auto& b){return a.distance<b.distance;});
+    ArmLookupResult best;
+    double score=1e100;
+    auto accept=[&](ArmLookupResult r){
+        if (!reachable(r)||!r.uvh||!((*r.uvh)[2]>=min_height)) return false;
+        const double change=previous.ticks?cv::norm(*r.target_camera-*previous.target_camera):0.;
+        const double cost=cv::norm(*r.target_camera-target)+.12*std::min(change,40.);
+        if (cost<score) {score=cost;best=r;}
+        return true;
+    };
+    auto refine=[&](ArmLookupResult r){
+        if (!accept(r)) return;
+        auto outside=target;
+        for(int i=0;i<9&&cv::norm(outside-*r.target_camera)>1.;++i) {
+            auto mid=.5*(outside+*r.target_camera);
+            auto trial=query(mid,yaw,r.offset,ArmPoint(0,0,0));
+            if (accept(trial)) r=trial;else outside=mid;
+        }
+    };
+    if (previous.ticks) refine(previous);
+    int valid=0;
+    for(auto it=ranks.begin();it!=end;++it) {
+        auto trial=query(d.rotation.t()*(it->point-d.origin),yaw,d.measured_offsets[it->index],ArmPoint(0,0,0));
+        if (accept(trial)&&++valid>=3) break;
+    }
+    if (best.ticks) refine(best);
+    // A different lobe may win by a few mm. Approach it with verified
+    // intermediate poses instead of jumping across an unmeasured chord.
+    if (previous.ticks&&best.ticks) {
+        const auto start=*previous.target_camera;
+        const auto delta=*best.target_camera-start;
+        const double distance=cv::norm(delta);
+        if (distance>10.) {
+            const auto direction=delta/distance;
+            const auto inward=(start-target)/std::max(1.,cv::norm(start-target));
+            auto step=[&](ArmPoint v) {
+                const auto p=start+v/std::max(1.,cv::norm(v)/10.);
+                auto trial=query(p,yaw,previous.offset,ArmPoint(0,0,0));
+                if (!reachable(trial)||!trial.uvh||!((*trial.uvh)[2]>=min_height)) return false;
+                best=trial;
+                return true;
+            };
+            for(double length:{10.,5.,2.}) {
+                if (step(length*direction)||step(length*direction+2.*inward)||
+                    step(length*direction+5.*inward)) return best;
+            }
+            for(int k=0;k<3;++k) {
+                ArmPoint v(0,0,0);v[k]=5.;
+                if (step(5.*direction+v)||step(5.*direction-v)) return best;
+            }
+            return previous;
+        }
+    }
+    return best;
+}
+
+ArmLookupResult ArmLookup::query(ArmPoint tag,std::optional<int> yaw,std::optional<ArmPoint> seed,
+                                 std::optional<ArmPoint> extension) const {
     const auto& d=*data_;
     ArmLookupResult out;
+    const auto ext=extension.value_or(ArmPoint(d.standoff,0.,0.));
+    // Undo aircraft height and yaw in the gravity-aligned frame, then retract along the ray.
+    if (ext[1]!=0. || ext[2]!=0.) {
+        const auto delta=d.rotation*(tag-d.center);
+        const double angle=ext[1]*CV_PI/180.,c=std::cos(angle),s=std::sin(angle);
+        tag=d.center+d.rotation.t()*ArmPoint(c*delta[0]+s*delta[1],c*delta[1]-s*delta[0],delta[2]-ext[2]);
+    }
     const auto toward=d.center-tag;
     const double distance=cv::norm(toward);
-    if (!std::isfinite(distance)||distance<d.standoff||(std::abs(tag[0])+std::abs(tag[1])+std::abs(tag[2]))>1e5) {
+    if (!std::isfinite(distance)||distance<ext[0]||(std::abs(tag[0])+std::abs(tag[1])+std::abs(tag[2]))>1e5) {
         out.reason="飞机 Tag 到旋转中心的距离小于追踪偏移，或坐标无效";return out;
     }
-    const auto target=tag+(d.standoff/distance)*toward;
+    const auto target=ext[0]==0. ? tag : tag+(ext[0]/distance)*toward;
     out.target_camera=target;
     auto metric=target;
     if (!d.correction.is_null()) {
@@ -447,6 +584,8 @@ ArmLookupResult ArmLookup::query(ArmPoint tag,std::optional<int> yaw,std::option
     if (seed&&converge(*seed)) return out;
     for (const auto& rank:nearest)
         if (rank.second<d.measured_offsets.size()&&converge(d.measured_offsets[rank.second])) return out;
+    if (nearest.front().second<d.measured_offsets.size())
+        project(point-d.measured_offsets[nearest.front().second]);
     out.reason="目标超出可查范围，或该位置无法估计 Tag 安装偏移";
     return out;
 }

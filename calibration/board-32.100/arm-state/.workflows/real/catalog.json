@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "active": "default",
+  "instances": {
+    "default": "默认机械臂",
+    "b7960be75e9d4c60b60b91a401b46494": "机械臂1"
+  }
+}

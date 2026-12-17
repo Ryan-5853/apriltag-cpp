@@ -10,7 +10,17 @@
   const background = base.getContext('2d');
   const speed = get('speed');
   const calibration = get('calibration');
-  const boundsInputs = [...calibration.querySelectorAll('input[type=number]')];
+  const tabs = [...document.querySelectorAll('.plane-tabs button')];
+  function selectView(id) {
+    for (const tab of tabs) {
+      const panel = document.getElementById(tab.getAttribute('aria-controls'));
+      panel.hidden = panel.id !== id;
+      tab.setAttribute('aria-pressed', String(!panel.hidden));
+    }
+  }
+  for (const tab of tabs) tab.onclick = () => selectView(tab.getAttribute('aria-controls'));
+  get('edit-link').onclick = () => selectView(get('area').id);
+  const boundsInputs = [...get('area').querySelectorAll('input[type=number]')];
   const thresholdForm = get('threshold-form');
   const thresholdInputs = new Map();
   let state = {};
@@ -37,10 +47,145 @@
   const verifiedPoints = () => model.domain.verified_points ?? [];
   const collecting = () => state.supplementing || state.calibrating || state.sparse_sampling;
 
+  const editor = get('editor');
+  const pen = editor.getContext('2d');
+  let regions = [], drag, scale = 1, center = [0, 0], loaded;
+  const toPixel = ([u,v]) => [300+(u-center[0])*scale, 210-(v-center[1])*scale];
+  const rectangle = (a,b) => a.map((v,i) => [Math.min(v,b[i]), Math.max(v,b[i])]);
+  const inputRect = () => {
+    const [a,b,c,d] = boundsInputs.map(el => el.valueAsNumber);
+    return [[a,b],[c,d]];
+  };
+  const selection = () => regions.length ? regions : [inputRect()];
+  function redraw(draft) {
+    pen.clearRect(0,0,600,420);
+    pen.font = '16px system-ui';
+    const step = [1,2,5,10,20,50,100,200,500,1000,2000,5000].find(n => n*scale >= 65) || 5000;
+    for (let axis=0;axis<2;axis++) {
+      for (let n=-6;n<=6;n++) {
+        const value = (Math.round(center[axis]/step)+n)*step;
+        const x = toPixel([value,value])[axis];
+        pen.fillStyle = value ? '#26394a' : '#507387';
+        if (axis) pen.fillRect(0,x,600,1); else pen.fillRect(x,0,1,420);
+        pen.fillStyle = '#afc5d6';
+        if (axis ? x > 20 && x < 396 : x > 0 && x+pen.measureText(value).width < 595) {
+          pen.fillText(value, axis ? 5 : x+3, axis ? x-4 : 415);
+        }
+      }
+    }
+    pen.fillStyle = '#85baca';
+    for (const point of model?.points_uv_mm ?? []) pen.fillRect(...toPixel(point),3,3);
+    for (const [[l,r],[b,t]] of [...regions, ...(draft ? [draft] : [])]) {
+      const [x,y] = toPixel([l,t]);
+      pen.fillStyle = '#40d6b62b';
+      pen.strokeStyle = '#56e5c5';
+      pen.fillRect(x,y,(r-l)*scale,(t-b)*scale);
+      pen.strokeRect(x,y,(r-l)*scale,(t-b)*scale);
+    }
+  }
+  function regionList(fit=false) {
+    if (boundsTouched) get('area-status').textContent = '区域已修改，尚未保存';
+    if (fit && regions.length) {
+      const ranges = [0,1].map(i => regions.flatMap(r => r[i]));
+      center = ranges.map(a => (Math.min(...a)+Math.max(...a))/2);
+      scale = Math.min(...ranges.map((a,i) => (i ? 340 : 505)/Math.max(1,Math.max(...a)-Math.min(...a))));
+    }
+    get('region-count').textContent = '区域列表 · '+regions.length;
+    get('edit-link').textContent = (regions.length ? regions.length+' 个矩形' : '输入框范围')+'　编辑区域 ›';
+    get('regions').replaceChildren(...regions.map((rect,i) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = (i+1)+'　U '+rect[0].join('…')+'　V '+rect[1].join('…');
+      button.title = '移除此矩形';
+      button.setAttribute('aria-label', '移除矩形 '+button.textContent);
+      button.onclick = () => { boundsTouched=true; regions.splice(i,1); regionList(); };
+      return button;
+    }));
+    redraw();
+  }
+  function addRegion(rect) {
+    if (!rect.every(([a,b]) => a<b && a>=-10000 && b<=10000)) {
+      get('area-status').textContent='请设置有效的矩形上下限'; return;
+    }
+    boundsTouched=true;
+    regions.push(rect);
+    regionList();
+  }
+  const cursor = e => {
+    const r = editor.getBoundingClientRect();
+    return [Math.round(center[0]+((e.clientX-r.left)*600/r.width-300)/scale),
+            Math.round(center[1]-((e.clientY-r.top)*420/r.height-210)/scale)];
+  };
+  editor.onpointerdown = e => {
+    if (get('fields').disabled) return;
+    editor.setPointerCapture(e.pointerId); drag=cursor(e);
+  };
+  editor.onpointermove = e => {
+    get('coords').textContent='U, V  '+format(cursor(e));
+    if (drag) redraw(rectangle(drag,cursor(e)));
+  };
+  editor.onpointerup = e => {
+    if (drag) addRegion(rectangle(drag,cursor(e)));
+    drag=null; redraw();
+  };
+  editor.onpointercancel = () => { drag=null; redraw(); };
+  get('add').onclick = () => {addRegion(inputRect()); regionList(true);};
+  get('clear').onclick = () => {boundsTouched=true; regions=[]; regionList();};
+  get('zoom-in').onclick = () => {scale=Math.min(100,scale*1.5); redraw();};
+  get('zoom-out').onclick = () => {scale=Math.max(.01,scale/1.5); redraw();};
+  get('save-area').onclick = async () => {
+    try {
+      await request('plane/settings',{regions:selection(),thresholds:thresholdValues(),optimize:get('optimize').checked});
+      get('area-status').textContent='目标区域已保存';
+      boundsTouched=false; loaded=null;
+    } catch(exc) {get('area-status').textContent=exc.message;}
+  };
+  function showReport(patch) {
+    const d = model?.report, v = patch?.validation;
+    const lines = [];
+    const num = n => Number(n).toFixed(2);
+    if (v?.attempted) {
+      lines.push('随机验证 · 有效 '+v.valid+' / '+v.attempted);
+      if (v.valid) lines.push('RMS '+num(v.rms_mm)+' · 最大 '+num(v.max_mm)+' · P95 '+num(v.p95_mm)+' mm',
+        '最大误差目标 '+format(v.worst_target),'实测 '+format(v.worst_actual));
+    }
+    if (d) {
+      lines.push('拟合样本 '+d.samples+' · 支撑面积 '+num(d.area_mm2)+' mm²',
+        '平面残差 RMS / 最大 '+num(d.plane_rms_mm)+' / '+num(d.plane_max_mm)+' mm',
+        '肩肘腕留一 RMSE（ticks） '+d.joint_rmse_ticks.map(num).join(' / '),
+        '最近邻 P50 / P95 / 最大（mm） '+d.nearest_p50_p95_max_mm.map(num).join(' / '),
+        '局部秩不足 '+d.rank_deficient);
+      for (const [title,rows] of [['局部线性留一残差（ticks）',d.nonlinearity_ticks],
+                                 ['与邻域中位梯度差（ticks/mm）',d.gradient_jump_ticks_per_mm]]) {
+        lines.push('',title);
+        rows.forEach(r => lines.push(format(r.uv_mm)+'  ·  '+num(r.value)));
+      }
+    }
+    const report = get('report');
+    const signature = lines.join('\n');
+    if (report.dataset.signature === signature) return;
+    report.dataset.signature = signature;
+    report.replaceChildren();
+    if (!lines.length) { report.textContent = '完成初采并拟合后显示报告。'; return; }
+    let group;
+    for (const line of lines) {
+      if (!line) { group = null; continue; }
+      if (!group) {
+        group = document.createElement('section');
+        report.append(group);
+      }
+      const row = document.createElement(group.childElementCount ? 'div' : 'h3');
+      row.textContent = line;
+      group.append(row);
+    }
+  }
+  regionList();
+
   function loadThresholds(groups, values) {
     if (!groups || !values) return;
     if (!thresholdInputs.size) {
       for (const [title, entries] of Object.entries(groups)) {
+        if (title === '限位证据与边缘跳过') continue;
         const group = document.createElement('details');
         group.open = title === '停稳与水平';
         const summary = document.createElement('summary');
@@ -48,6 +193,7 @@
         const fields = document.createElement('div');
         fields.className = 'sampling-options';
         for (const [key, spec] of Object.entries(entries)) {
+          if (['command_ticks','fixed_ticks','probes','probe_delta_ticks','correction_ticks','separation_mm'].includes(key)) continue;
           const label = document.createElement('label');
           label.textContent = spec.label;
           const input = document.createElement('input');
@@ -69,7 +215,7 @@
     for (const input of thresholdInputs.values()) {
       if (!input.validity.valid) {
         input.closest('details').open = true;
-        get('thresholds').open = true;
+        selectView(get('thresholds').id);
         input.reportValidity();
         throw new Error('请检查采样门限的取值');
       }
@@ -122,7 +268,7 @@
     if (!model) return;
     const [[minU, maxU], [minV, maxV]] = model.domain.bounds_uv_mm;
     const extra = model.supplemental_uv_mm ?? [];
-    const [[rectLeft, rectRight], [rectBottom, rectTop]] = state.patch?.bounds_uv_mm ?? model.domain.bounds_uv_mm;
+    const [[rectLeft, rectRight], [rectBottom, rectTop]] = state.automatic_settings?.bounds_uv_mm ?? state.patch?.bounds_uv_mm ?? model.domain.bounds_uv_mm;
     const left = Math.min(minU, rectLeft, ...extra.map(([u]) => u));
     const right = Math.max(maxU, rectRight, ...extra.map(([u]) => u));
     const bottom = Math.min(minV, rectBottom, ...extra.map(([, v]) => v));
@@ -146,7 +292,7 @@
       background.moveTo(x, 17);
       background.lineTo(x, base.height - 26);
       background.stroke();
-      background.fillText(u, x - 13, base.height - 8);
+      if (x < base.width - 112) background.fillText(u, x - 13, base.height - 8);
     }
     for (let v = Math.ceil(limits[0][1] / interval) * interval; v <= limits[1][1]; v += interval) {
       const [, y] = pixel([0, v]);
@@ -174,8 +320,7 @@
     background.strokeStyle = '#76bfd0';
     background.lineWidth = 2.5;
     background.stroke();
-    if (state.patch_bounds_uv_mm) {
-      const [[uMin, uMax], [vMin, vMax]] = state.patch_bounds_uv_mm;
+    for (const [[uMin,uMax],[vMin,vMax]] of state.automatic_settings?.regions ?? state.patch?.regions ?? [state.patch_bounds_uv_mm]) {
       const [lx, ty] = pixel([uMin, vMax]);
       const [rx, by] = pixel([uMax, vMin]);
       background.save();
@@ -213,6 +358,10 @@
       background.lineTo(right, top);
       background.stroke();
     }
+    for (const [type,letter,color] of [['command','C','#ff8585'],['level','L','#deacff'],['boundary','B','#ffbb6e']]) {
+      background.fillStyle = color;
+      for (const point of state.patch?.categories?.[type] ?? []) background.fillText(letter,...pixel(point));
+    }
     background.strokeStyle = '#ffc389';
     background.lineWidth = 1.8;
     for (const point of state.patch?.failed_uv_mm ?? []) {
@@ -248,6 +397,8 @@
       background.arc(x, y, 2, 0, Math.PI * 2);
       background.fill();
     }
+    background.fillStyle = '#66e0b5';
+    for (const p of state.patch?.validation_points ?? []) background.fillRect(...pixel(p),4,4);
     background.fillStyle = '#b3c4d5';
     background.fillText('V · mm', 13, 22);
     background.fillText('U · mm', base.width - 70, base.height - 8);
@@ -292,17 +443,21 @@
     canvas.dataset.active = active();
     const label = get('state');
     label.dataset.active = active();
-    label.textContent = operation ? '正在切换控制' : state.sparse_sampling ? '正在补充稀疏点' : collecting() ? '正在标定' :
+    label.textContent = operation ? '正在切换控制' : state.patch?.phase === 'validate' ? '随机验证中' : state.sparse_sampling ? '正在补充稀疏点' : collecting() ? '正在标定' :
       state.active || lease ? (lease ? '控制已启用' : '另一页面正在控制') :
       model ? (state.session ? '可查询 · 等待启用' : '可查询 · 串口未连接') : '等待静态采样';
     get('start').disabled = operation || collecting() || !state.ready || Boolean(lease);
-    get('fields').disabled = operation || collecting() || !state.calibrate_ready || Boolean(lease);
+    get('fields').disabled = operation || collecting() || state.active || Boolean(lease);
+    calibration.querySelector('button.primary').disabled = !state.calibrate_ready;
+    get('area-fields').disabled = get('fields').disabled;
     get('threshold-fields').disabled = operation || collecting() || state.active || Boolean(lease) || !thresholdInputs.size;
     get('sparse').disabled = !state.ready || !state.calibrate_ready;
     get('stop').disabled = operation || (!state.active && !lease && !collecting());
     const patch = state.patch;
-    get('retry').hidden = !patch?.stalled;
-    const counts = patch?.mode === 'automatic' && patch?.total != null ?
+    get('validate').disabled = get('sparse').disabled;
+    showReport(patch);
+    const counts = patch?.postprocess ? (patch.validation?.attempted ? '验证有效 '+patch.validation.valid+' / '+patch.validation.attempted :
+      '累计新增 '+patch.added+' · 待补采 '+(patch.sparse_uv_mm?.length ?? 0)) : patch?.mode === 'automatic' && patch?.total != null ?
       `${patch.spacing_mm ?? 15} mm 网格 · 可查 ${patch.queryable}/${patch.total} · 确认不可达 ${patch.unreachable} · 尝试失败 ${patch.failed_uv_mm?.length ?? 0} · 待确认 ${patch.pending}` +
       (patch.interior ? `（含内部空洞 ${patch.interior} 点）` : '') +
       (patch.edge_skipped ? ` · 同侧边缘跳过 ${patch.edge_skipped}` : '') +
@@ -313,9 +468,12 @@
         ` · 重复 ${patch.skipped_duplicate} · 落回旧范围 ${patch.skipped_covered ?? 0}` : '') +
       (patch.added_outside ? ` · 矩形外已保存 ${patch.added_outside}` : '');
     const progress = state.supplement_progress || (patch?.phase ? '已载入采样记录' : '');
+    const cats = patch?.categories;
+    const breakdown = cats ? '第 '+patch.ring+' 环 · 指令越界 '+cats.command.length+' · 水平不可达 '+cats.level.length+
+      ' · 边界受阻 '+cats.boundary.length+' · 疑似 '+cats.suspect.length+' · 干涉跳过 '+cats.interference.length : '';
     const ring = patch?.last_ring;
     const last = ring ? `第 ${ring.ring} 环 · ${ring.targets} 个目标 · 新增可查 ${ring.gained} · 预测裁剪 ${ring.clipped_predictions}` : '';
-    get('patch').textContent = [progress, counts, last].filter(Boolean).join('。');
+    get('patch').textContent = [progress, counts, breakdown, last].filter(Boolean).join('。');
     const feedback = get('feedback');
     const timeouts = state.feedback_timeouts ?? [];
     feedback.textContent = [state.write_warning,
@@ -344,16 +502,21 @@
     if (!operation && lease && (!state.active || state.session !== lease.session)) setLease(null);
     const nextKey = JSON.stringify([next.model?.domain.coverage_version, next.model?.domain.coverage_thresholds,
       next.model?.capture_last_timestamp_us, next.model?.supplement_last_timestamp_us,
-      next.model?.automatic_revision, next.patch_bounds_uv_mm, next.patch?.unreachable_uv_mm,
+      next.model?.automatic_revision, next.patch_bounds_uv_mm, next.automatic_settings?.regions, next.patch?.categories, next.patch?.validation_points, next.patch?.unreachable_uv_mm,
       next.patch?.failed_uv_mm, next.patch?.deferred_uv_mm, next.patch?.pending_uv_mm, next.patch?.sparse_uv_mm]);
     if (nextKey !== viewKey) {
       model = next.model;
       target = undefined;
       viewKey = nextKey;
-      makeView();
+      makeView(); redraw();
     }
     const saved = state.automatic_settings ?? state.patch;
     loadThresholds(state.threshold_groups, state.sampling_thresholds);
+    if (!boundsTouched && loaded !== JSON.stringify(saved?.regions ?? saved?.bounds_uv_mm)) {
+      loaded = JSON.stringify(saved?.regions ?? saved?.bounds_uv_mm);
+      regions = structuredClone(saved?.regions ?? (saved?.bounds_uv_mm ? [saved.bounds_uv_mm] : []));
+      regionList(true);
+    }
     if (!boundsTouched && saved?.bounds_uv_mm) {
       saved.bounds_uv_mm.flat().forEach((value, i) => { boundsInputs[i].value = value; });
       get('optimize').checked = saved.optimize ?? false;
@@ -485,7 +648,9 @@
       render();
     }
   };
-  calibration.addEventListener('input', () => { boundsTouched = true; });
+  for (const form of [calibration, get('area')]) {
+    form.addEventListener('input', () => { boundsTouched = true; get('area-status').textContent=''; });
+  }
   thresholdForm.addEventListener('input', () => {
     thresholdsTouched = true;
     get('threshold-status').textContent = '';
@@ -509,16 +674,20 @@
   };
   calibration.onsubmit = async (event) => {
     event.preventDefault();
-    const sparse = event.submitter === get('sparse');
+    const validate = event.submitter === get('validate');
+    const sparse = validate || event.submitter === get('sparse');
     if (operation || lease || !state.calibrate_ready || (sparse && !state.ready)) return;
-    const [u0, u1, v0, v1] = boundsInputs.map((input) => input.valueAsNumber);
     try {
+      if (!regions.length && !inputRect().every(([a,b]) => a < b && a >= -10000 && b <= 10000)) {
+        selectView(get('area').id);
+        throw new Error('请设置有效的矩形上下限');
+      }
       const thresholds = thresholdValues();
       operation = true;
       error = '';
       render();
-      await request(sparse ? 'plane/sparse' : 'plane/calibrate', { session: state.session, bounds_uv_mm: [[u0, u1], [v0, v1]],
-        thresholds, optimize: get('optimize').checked, retry_stalled: event.submitter === get('retry') });
+      await request(sparse ? 'plane/sparse' : 'plane/calibrate', { session: state.session, regions: selection(), validate,
+        manual_end: get('manual-end').checked, thresholds, optimize: get('optimize').checked });
       thresholdsTouched = false;
       state.calibrating = !sparse;
       state.sparse_sampling = sparse;

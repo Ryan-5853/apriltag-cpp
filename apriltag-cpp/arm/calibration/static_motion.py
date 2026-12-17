@@ -18,11 +18,18 @@ MAX_PITCH_PER_TICK = 3 * 360 / TICKS_PER_TURN
 
 
 def active_level(data):
-    return data.get('mocap_level', data['level'])
+    level = data.get('mocap_level', data['level'])
+    origin = data.get('mocap_origin') or {}
+    if level and 'alignment_xyzw' in origin:
+        return dict(level, alignment_xyzw=origin['alignment_xyzw'])
+    return level
 
 
 def relative_vertical(frame, level):
-    relative = Rotation.from_quat(frame['quaternion']) * Rotation.from_quat(level['quaternion']).inv()
+    attitude = Rotation.from_quat(frame['quaternion'])
+    if 'alignment_xyzw' in level:
+        attitude = Rotation.from_quat(level['alignment_xyzw']) * attitude
+    relative = attitude * Rotation.from_quat(level['quaternion']).inv()
     return relative.apply([0, 0, 1])
 
 

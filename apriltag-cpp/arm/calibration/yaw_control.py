@@ -3,13 +3,16 @@
 import json
 import threading
 import time
+from types import SimpleNamespace
 from uuid import uuid4
 
 import numpy as np
 
 from arm import atomic_json, rebase_range
+from command_motion import LandingWindow
+from plane_thresholds import capture_thresholds
 from mocap_follow import MocapStream, STALE_SECONDS, TRACKER, Y_OFFSET_MM
-from mocap_motion import MocapMotion, axis_bounds
+from mocap_motion import MocapMotion, active_origin, aligned_displacement, axis_bounds, check_manual_end, configured_end, verify_end_home
 from plane_inverse import PlaneLookup
 from spatial import FIXED_TOLERANCE
 from sts import ServoError
@@ -82,6 +85,8 @@ class YawControl(MocapMotion):
             reference = calibration_reference(capture)
             model = self.model if self.model and self.model['reference'] == reference else None
             dataset = self.dataset if self.dataset and self.dataset['reference'] == reference else None
+            if self.extension_pending():
+                model = None
             with self.arm.lock:
                 self.release_disconnected()
                 ready = bool(self.arm.bus and not self.arm.draft and not self.arm.spatial_busy and planar
@@ -90,7 +95,10 @@ class YawControl(MocapMotion):
                             collecting=self.worker is not None, tracking=self.token is not None,
                             open_loop_tracking=self.arm.open_loop_tracking,
                             follow=self.follow_status,
+                            extension=dataset.get('extension') if dataset and not dataset['complete'] else None,
+                            complete=bool(dataset and dataset['complete']),
                             settings=self.sampling_settings(dataset) if dataset else None,
+                            end_ticks=dataset.get('end_ticks') if dataset else None,
                             visited=len(dataset['samples']) if dataset else 0,
                             total=len(dataset['yaw_ticks']) * len(dataset['points']) if dataset else 0,
                             progress=self.progress, error=self.error, applied=self.applied,
@@ -113,13 +121,16 @@ class YawControl(MocapMotion):
             raise ValueError('当前舵机配置与已标定的位姿不一致')
         return signature
 
-    def controlled_pose(self, body, reference, *, tracking=False):
+    def controlled_pose(self, body, reference, *, tracking=False, sampling=False):
         signature = self.check_available(body, reference)
         axes = DRIVEN if tracking else (*DRIVEN, *FIXED)
         ticks = [self.arm.sample(self.arm.joints[axis]) for axis in axes]
-        if not tracking:
+        if not tracking and not sampling:
             self.check_fixed(ticks, reference)
         for axis, tick in zip(axes, ticks):
+            if axis in FIXED and body.get('manual_end') is True:
+                check_manual_end(self.arm, axis, tick)
+                continue
             low, high = axis_bounds(signature[axis - 1])
             if not low <= tick <= high:
                 raise ValueError(f'ID {axis} 当前位置超出已标定行程')
@@ -154,7 +165,30 @@ class YawControl(MocapMotion):
             reference = calibration_reference(capture)
             signature = reference['origin']['signature']
             dataset = self.dataset
-            same_plan = dataset and dataset['reference'] == reference and self.sampling_settings(dataset) == settings
+            origin_stamp = active_origin(capture)['timestamp_us']
+            saved_end = configured_end(capture)
+            same_plan = (dataset and dataset['reference'] == reference and self.sampling_settings(dataset) == settings
+                         and (not saved_end or dataset.get('end_ticks') == saved_end)
+                         and dataset.get('mocap_origin_us') == origin_stamp)
+            pending = dataset and not dataset['complete'] and dataset.get('extension')
+            if pending:
+                if not planar or dataset['plane'] != planar.model['plane']:
+                    raise ValueError('平面参考已变更，不能混合不同平面的切片')
+                if body.get('append') is not True:
+                    raise ValueError('当前实例有待补采切片，请使用仅补采按钮')
+                if dataset['reference'] != reference or (saved_end and saved_end != dataset.get('end_ticks')):
+                    raise ValueError('标定参考或末端已改变，无法复用原有切片')
+                if dataset['mocap_origin_us'] != origin_stamp and 'alignment_xyzw' not in active_origin(capture):
+                    raise ValueError('动捕坐标系已改变，请先在原点完成重新对齐')
+                if dataset['mocap_origin_us'] != origin_stamp or body.get('retry') is True:
+                    dataset = dict(dataset, samples=dataset['samples'][:pending['start']], mocap_origin_us=origin_stamp)
+                bounds = axis_bounds(signature[0])
+                if any(type(t) is not int or not bounds[0] <= t <= bounds[1] for t in dataset['yaw_ticks']):
+                    raise ValueError('Yaw 指令超出底座行程')
+                body = dict(body, manual_end=bool(dataset.get('end_ticks')), restart=False)
+                same_plan = True
+            elif body.get('append'):
+                raise ValueError('没有待补采的切片')
             if same_plan:
                 settings, grid = dataset['settings'], dataset['yaw_ticks']
             else:
@@ -168,9 +202,31 @@ class YawControl(MocapMotion):
                     raise ValueError('现有平面偏离竖直方向，无法用作 yaw 参考')
                 seed, points = reference_points(planar, settings['points_per_slice'])
                 dataset = dict(version=3, reference=reference, plane=plane, settings=settings, yaw_ticks=grid,
-                               seed=seed, points=points, samples=[], complete=False)
+                               seed=seed, points=points, samples=[], complete=False, mocap_origin_us=origin_stamp)
             with self.arm.lock:
-                self.prepare_arm(body, reference)
+                if saved_end:
+                    self.check_available(body, reference)
+                    for axis, expected in zip(FIXED, saved_end):
+                        check_manual_end(self.arm, axis, expected)
+                    body = dict(body, manual_end=True)
+                manual = body.get('manual_end', False)
+                if type(manual) is not bool:
+                    raise ValueError('末端姿态选项无效')
+                if not dataset['samples']:
+                    dataset = dict(dataset, end_ticks=None)
+                if dataset['samples'] and manual != bool(dataset.get('end_ticks')):
+                    raise ValueError('切换末端模式后请重新采集 yaw 切片')
+                if manual:
+                    self.check_available(body, reference)
+                    if pending:
+                        verify_end_home(self.arm, dataset['end_ticks'])
+                    end = saved_end or dataset.get('end_ticks') or [self.arm.sample(self.arm.joints[i]) for i in FIXED]
+                    dataset = dict(dataset, end_ticks=end)
+                # Keep physical limits and manual end mode, without the vision
+                # controller's requirement to match a reference readback.
+                self.release_disconnected()
+                self.controlled_pose(body, reference, sampling=True)
+                self.reserve_arm()
             try:
                 self.save_dataset(dataset)
                 self.data = capture
@@ -191,6 +247,8 @@ class YawControl(MocapMotion):
     def capture(self, signature):
         dataset = self.dataset
         grid, points = dataset['yaw_ticks'], dataset['points']
+        settings = SimpleNamespace(**capture_thresholds(self.data))
+        self.pose_gap_seconds = settings.mocap_gap_seconds
         limits = {axis: axis_bounds(record) for axis, record in enumerate(signature, 1)}
         limits[1] = (min(grid), max(grid))
         fixed = list(zip(FIXED, self.data['origin']['fixed_ticks'][1:]))
@@ -206,16 +264,24 @@ class YawControl(MocapMotion):
                 goals.append((1, goal))
             if visit != 0 or index == start:
                 goals.extend(zip((2, 3, 4), arm_goals))
-            if index == start:
+            if index == start and not dataset.get('end_ticks'):
                 goals.extend(fixed)
             self.progress = f'yaw 切片 {section + 1}/{len(grid)} · 实测 {visit + 1}/{len(points)}'
-            ticks, frame = self.measure(goals, signature, limits)
+            ticks, frame, landing = self.measure_yaw(goals, signature, limits, settings)
             position, rotation = self.relative_measurement(frame, self.data)
             sample = dict(yaw_command_ticks=goal, point_index=point_index, command_ticks=[goal, *arm_goals],
-                          ticks=ticks, position=position.tolist(),
+                          ticks=ticks, landing=landing, position=position.tolist(),
                           quaternion=rotation.as_quat().tolist(), timestamp_us=frame['timestamp_us'])
             self.check()
             self.save_dataset(dict(self.dataset, samples=[*self.dataset['samples'], sample]))
+
+    def measure_yaw(self, goals, signature, limits, settings):
+        # Wait for live tracking before moving. set_goals verifies target registers.
+        _, before = self.stable_pose(size=1)
+        self.send_goals(goals, signature, limits)
+        window = LandingWindow(settings)
+        ticks, frame = self.stable_pose(after=before['timestamp_us'], landing=window)
+        return ticks, frame, window.summary()
 
     def run(self, signature):
         try:
@@ -223,6 +289,10 @@ class YawControl(MocapMotion):
             self.check()
             self.progress = '正在拟合各切片平面和 yaw 指令映射'
             model = fit_yaw(self.dataset)
+            if self.dataset.get('extension'):
+                # Validate the inverse before committing the fitted model.
+                _, planar = self.require_reference()
+                SpaceInverse(model, planar)
             with self.lock:
                 self.check()
                 atomic_json(self.model_path, model)
@@ -237,7 +307,12 @@ class YawControl(MocapMotion):
                 self.worker = None
                 self.release()
 
+    def extension_pending(self):
+        return bool(self.dataset and self.dataset.get('extension') and not self.dataset['complete'])
+
     def model_for(self, reference, planar):
+        if self.extension_pending():
+            raise ValueError('请先完成新增 Yaw 切片补采')
         if not self.model or self.model['reference'] != reference:
             raise ValueError('请先用当前标定原点完成 yaw 采样')
         return SpaceInverse(self.model, planar)
@@ -319,14 +394,14 @@ class YawControl(MocapMotion):
             self.follow_stream = stream
             self.follow_status = dict(state='正在连接动捕 SSE', tracker=stream.tracker, speed=speed, acceleration=acceleration,
                                       target_xyz_mm=None, command_ticks=None, lookup_ms=None, sent=0)
-            self.follow_worker = threading.Thread(target=self.run_follow, args=(stream, inverse, speed, acceleration),
+            self.follow_worker = threading.Thread(target=self.run_follow, args=(stream, inverse, speed, acceleration,
+                                                                               active_origin(capture)),
                                                   daemon=True)
             self.follow_worker.start()
             return self.follow_status
 
-    def run_follow(self, stream, inverse, speed, acceleration):
+    def run_follow(self, stream, inverse, speed, acceleration, origin):
         reference = inverse.model['reference']
-        origin = reference['origin']['position']
         legacy = reference['coordinate_frame'] == 'legacy_rotated_z_180'
         revision = sent = 0
         next_slot = 0.
@@ -349,7 +424,7 @@ class YawControl(MocapMotion):
                     if position is None or time.monotonic() - received > STALE_SECONDS:
                         self.follow_status = dict(self.follow_status, state=state or '等待新动捕帧')
                     elif update != revision:
-                        xyz = [p - o for p, o in zip(position, origin)]
+                        xyz = aligned_displacement(position, origin).tolist()
                         xyz[1] += Y_OFFSET_MM
                         if legacy:
                             xyz[0], xyz[1] = -xyz[0], -xyz[1]

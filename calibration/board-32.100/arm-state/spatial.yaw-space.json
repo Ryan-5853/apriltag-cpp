@@ -1,0 +1,264 @@
+{
+  "version": 3,
+  "reference": {
+    "origin": {
+      "position": [
+        1552.7088289326666,
+        -528.5256812543428,
+        478.3219208529111
+      ],
+      "quaternion": [
+        0.1380171737830913,
+        -0.00784196823245226,
+        -0.007441261210892855,
+        0.9903708350445102
+      ],
+      "timestamp_us": 1797323733966296,
+      "ticks": [
+        1056,
+        3089,
+        2019
+      ],
+      "fixed_ticks": [
+        1024,
+        2037,
+        1566
+      ],
+      "signature": [
+        {
+          "id": 1,
+          "servo": {
+            "model": 777,
+            "mode": 0,
+            "offset_register": 2328,
+            "min_ticks": 754,
+            "max_ticks": 3460
+          },
+          "left": {
+            "ticks": 813,
+            "normalized": 0
+          },
+          "right": {
+            "ticks": 3290,
+            "normalized": 1
+          },
+          "calibrated_at": "2026-12-04T02:35:34+00:00"
+        },
+        {
+          "id": 2,
+          "servo": {
+            "model": 777,
+            "mode": 0,
+            "offset_register": 3299,
+            "min_ticks": 814,
+            "max_ticks": 3196
+          },
+          "left": {
+            "ticks": 2992,
+            "normalized": 0
+          },
+          "right": {
+            "ticks": 995,
+            "normalized": 1
+          },
+          "calibrated_at": "2026-12-07T02:19:30+00:00"
+        },
+        {
+          "id": 3,
+          "servo": {
+            "model": 777,
+            "mode": 0,
+            "offset_register": 1931,
+            "min_ticks": 919,
+            "max_ticks": 3115
+          },
+          "left": {
+            "ticks": 3101,
+            "normalized": 0
+          },
+          "right": {
+            "ticks": 1092,
+            "normalized": 1
+          },
+          "calibrated_at": "2026-12-07T02:20:26+00:00"
+        },
+        {
+          "id": 4,
+          "servo": {
+            "model": 777,
+            "mode": 0,
+            "offset_register": 1852,
+            "min_ticks": 809,
+            "max_ticks": 3144
+          },
+          "left": {
+            "ticks": 2961,
+            "normalized": 0
+          },
+          "right": {
+            "ticks": 1019,
+            "normalized": 1
+          },
+          "calibrated_at": "2026-12-04T02:42:58+00:00"
+        },
+        {
+          "id": 5,
+          "servo": {
+            "model": 777,
+            "mode": 0,
+            "offset_register": 3878,
+            "min_ticks": 0,
+            "max_ticks": 4095
+          },
+          "left": {
+            "ticks": 2990,
+            "normalized": 0
+          },
+          "right": {
+            "ticks": 1179,
+            "normalized": 1
+          },
+          "calibrated_at": "2026-12-04T02:43:23+00:00"
+        },
+        {
+          "id": 6,
+          "servo": {
+            "model": 777,
+            "mode": 0,
+            "offset_register": 1638,
+            "min_ticks": 1458,
+            "max_ticks": 2852
+          },
+          "left": {
+            "ticks": 1563,
+            "normalized": 0
+          },
+          "right": {
+            "ticks": 2620,
+            "normalized": 1
+          },
+          "calibrated_at": "2026-12-10T07:03:31+00:00"
+        }
+      ]
+    },
+    "coordinate_frame": "mocap_world"
+  },
+  "plane": {
+    "normal": [
+      0.9986108890374041,
+      -0.05070386532100718,
+      0.014332143504527465
+    ],
+    "offset_mm": 0.2844072989605385,
+    "origin_xyz_mm": [
+      0.28401222566371015,
+      -0.01442054938280657,
+      0.004076166222437483
+    ],
+    "u_axis": [
+      0.05070907367245024,
+      0.9987134673404989,
+      -0.0
+    ],
+    "v_axis": [
+      -0.014313704733828234,
+      0.0007267697208552125,
+      0.999897289556565
+    ],
+    "rms_mm": 0.30159569179546575,
+    "max_abs_mm": 0.8315049025173292
+  },
+  "reference_uv_mm": [
+    -92.44655010431033,
+    12.757789763058792
+  ],
+  "pivot_xy_mm": [
+    11.25045034197306,
+    200.95866319525135
+  ],
+  "settings": {
+    "range": [
+      0,
+      0.3
+    ],
+    "count": 5,
+    "points_per_slice": 5
+  },
+  "slices": [
+    {
+      "command_ticks": 813,
+      "feedback_ticks": 818.0,
+      "rms_mm": 1.1317532108344366,
+      "samples": 5,
+      "angle_deg": 18.139801300017844,
+      "normal_xy": [
+        -0.9648646878628792,
+        -0.26274728184182705
+      ],
+      "plane_offset_mm": -62.06233992125427,
+      "along_mm": -294.9896489764403,
+      "offset_mm": 1.5941648533898982,
+      "height_mm": 5.364194727549721
+    },
+    {
+      "command_ticks": 999,
+      "feedback_ticks": 994.0,
+      "rms_mm": 1.7964610014652622,
+      "samples": 5,
+      "angle_deg": 2.3701380540778043,
+      "normal_xy": [
+        -0.9999561569637405,
+        0.009363981541358389
+      ],
+      "plane_offset_mm": -9.658943868951777,
+      "along_mm": -293.76703448887156,
+      "offset_mm": -0.29075999361738625,
+      "height_mm": 17.32178386247771
+    },
+    {
+      "command_ticks": 1184,
+      "feedback_ticks": 1179.0,
+      "rms_mm": 2.25443598942979,
+      "samples": 5,
+      "angle_deg": -13.859236537704252,
+      "normal_xy": [
+        -0.9574913521115798,
+        0.2884619743251067
+      ],
+      "plane_offset_mm": 47.437062052525434,
+      "along_mm": -294.71443606147903,
+      "offset_mm": 0.24033821928905466,
+      "height_mm": 10.363284233730283
+    },
+    {
+      "command_ticks": 1370,
+      "feedback_ticks": 1363.0,
+      "rms_mm": 2.1959610000275833,
+      "samples": 5,
+      "angle_deg": -30.276366525829832,
+      "normal_xy": [
+        -0.836926464475032,
+        0.5473153506538279
+      ],
+      "plane_offset_mm": 99.62484986307415,
+      "along_mm": -293.6694648750105,
+      "offset_mm": -0.9471117220998945,
+      "height_mm": 22.206739262125065
+    },
+    {
+      "command_ticks": 1556,
+      "feedback_ticks": 1548.0,
+      "rms_mm": 1.8014350297699409,
+      "samples": 5,
+      "angle_deg": -46.37880664567084,
+      "normal_xy": [
+        -0.652290654032423,
+        0.7579689325176551
+      ],
+      "plane_offset_mm": 146.60945080643657,
+      "along_mm": -295.5487047466751,
+      "offset_mm": 1.6275909958818544,
+      "height_mm": 15.055014031453215
+    }
+  ]
+}

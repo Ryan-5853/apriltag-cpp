@@ -56,12 +56,27 @@ def full_tracker_pose(payload, name=None):
         return None
 
 
+class FrameDelay:
+    """Estimate excess transit time without assuming synchronized clocks."""
+    def __init__(self):
+        self.floor = self.previous = None
+
+    def sample(self, timestamp, now):
+        offset = now - timestamp / 1e6
+        if self.previous is None or timestamp < self.previous:
+            self.floor = offset
+        self.previous = timestamp
+        self.floor = min(self.floor, offset)
+        return offset - self.floor
+
+
 class MocapStream:
-    def __init__(self, mocap_url=None, *, decode=None, timeout=1., tracker=TRACKER, stream_url=None):
+    def __init__(self, mocap_url=None, *, decode=None, timeout=1., tracker=TRACKER, stream_url=None, guard_delay=False):
         self.url = stream_url or (mocap_url.rsplit('/', 1)[0] + '/stream' if mocap_url else STREAM_URL)
         if decode is None:
             decode = lambda payload: tracker_pose(payload, tracker)
         self.decode, self.timeout, self.tracker = decode, timeout, tracker
+        self.guard_delay = guard_delay
         self.condition = threading.Condition()
         self.closed = threading.Event()
         self.revision = 0
@@ -100,6 +115,7 @@ class MocapStream:
         request = Request(self.url, headers={'Accept': 'text/event-stream', 'Cache-Control': 'no-cache'})
         while not self.closed.is_set():
             previous = None
+            delay = FrameDelay()
             try:
                 with urlopen(request, timeout=self.timeout) as response:
                     if response.headers.get_content_type() != 'text/event-stream':
@@ -114,6 +130,12 @@ class MocapStream:
                         else:
                             position, timestamp = sample
                             if timestamp != previous:
+                                if self.guard_delay:
+                                    age = delay.sample(timestamp, time.monotonic())
+                                    if age > STALE_SECONDS:
+                                        self.publish(None, '正在丢弃动捕积压帧')
+                                        previous = timestamp
+                                        continue
                                 self.publish(position, '')
                                 previous = timestamp
                     self.publish(None, '动捕 SSE 已断开，正在重连')

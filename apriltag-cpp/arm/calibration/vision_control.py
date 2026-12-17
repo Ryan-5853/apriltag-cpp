@@ -7,7 +7,8 @@ import time
 from collections import Counter, deque
 from contextlib import contextmanager, nullcontext
 from http.client import HTTPException
-from urllib.parse import urlsplit
+from typing import NamedTuple
+from urllib.parse import urljoin, urlsplit
 from urllib.request import Request, urlopen
 
 import numpy as np
@@ -16,12 +17,12 @@ from scipy.spatial.transform import Rotation
 from arm import atomic_json
 from kinematics import LOCAL
 from mocap_follow import MocapStream, STALE_SECONDS, full_tracker_pose
-from mocap_motion import MocapMotion, axis_bounds
+from mocap_motion import MocapMotion, axis_bounds, configured_end, verify_end_home
 from plane_calibration import read_automatic
 from pose_table import PoseTable
 from spatial import FIXED_TOLERANCE, TRACKER, TrackingUnavailable, poses_are_stable, simulated_frame
 from sts import ServoError
-from vision_model import (AIRCRAFT_OFFSET_MM, MIN_PAIRS, MIN_SPREAD_MM, MIN_VALIDATION_PAIRS, MIN_QUADRATIC_PAIRS, VisionTransform,
+from vision_model import (AIRCRAFT_OFFSET_MM, MIN_PAIRS, MIN_SPREAD_MM, MIN_VALIDATION_PAIRS, VisionTransform,
                           VisionWorkspace, dense_reference_samples, fit_vision, isolated_pair,
                           validate_vision_models, visual_yaw_model, xyz)
 from yaw_control import DRIVEN, FIXED, MAX_SPEED, MIN_SPEED, TRACKING_ACCELERATION, calibration_reference
@@ -29,8 +30,12 @@ from yaw_model import SpaceInverse
 
 VERSION = 1
 MAX_SEARCH_POINTS = 48
-MAX_PAIRS = 48
-TAG_WAIT = 1.2
+DEFAULT_PAIRS = 96
+MAX_PAIRS = 240
+TAG_WAIT = 3.
+TAG_STABLE_US = 200_000
+EDGE_PX = 10
+MOCAP_WAIT = 15.
 POSE_TIMEOUT = 8.
 SETTLE_TOLERANCE = 3
 DEFAULT_REFERENCE_TOLERANCE = 48
@@ -39,7 +44,7 @@ MIN_POINT_DISTANCE = 5.
 MIN_YAW_BAND_GAP = 32
 MIN_YAW_BANDS = 3
 MIN_PAIRS_PER_YAW_BAND = 2
-UNUSABLE_VISIBILITY = ('missing', 'unstable', 'outlier')
+UNUSABLE_VISIBILITY = ('missing', 'unstable', 'edge', 'outlier')
 TAG_STREAM_PATH = '/api/detections/stream'
 MAX_STREAM_EVENT = 256 * 1024
 AIRCRAFT_STATUS_INTERVAL = .5
@@ -47,10 +52,60 @@ AIRCRAFT_SPEED = 300
 TAG_STREAM_RETRY_SECONDS = .25
 
 
+class Observation(NamedTuple):
+    frame_id: str
+    stamp: int
+    point: np.ndarray | None
+    corners_px: list | None = None
+    resolution: list | None = None
+    edge: bool = False
+
+
+def checked_resolution(size):
+    if (not isinstance(size, list) or len(size) != 2
+            or any(type(v) is not int or v <= 2 * EDGE_PX for v in size)):
+        raise ValueError('视觉接口缺少有效的全帧分辨率 resolution')
+    return size
+
+
+def near_edge(corners, size):
+    width, height = checked_resolution(size)
+    if (not isinstance(corners, list) or len(corners) != 4
+            or any(not isinstance(p, list) or len(p) != 2 or
+                   any(type(v) not in (int, float) or not math.isfinite(v) for v in p) for p in corners)):
+        raise ValueError('视觉接口需要四个有效的 corners_px 角点')
+    return any(min(x, y, width - 1 - x, height - 1 - y) <= EDGE_PX for x, y in corners)
+
+
 class TagReader:
     def __init__(self, url, optical_frame=None):
         self.url = url
         self.optical_frame = optical_frame or f'camera-optical@{urlsplit(url).netloc}'
+        self.size_stream = self.size = None
+
+    def optics(self):
+        with urlopen(urljoin(self.url, '/api/status'), timeout=2.) as response:
+            config = json.loads(response.read(1024 * 1024)).get('config', {})
+        if not config.get('calibrated'):
+            return None
+        keys = ('calibrated', 'fx', 'fy', 'cx', 'cy', 'distortion', 'tag_size_m', 'width', 'height')
+        return {key: config.get(key) for key in keys}
+
+    def resolution(self, packet, board):
+        if 'resolution' in packet or not board:
+            return checked_resolution(packet.get('resolution'))
+        # Older board streams publish the full image dimensions only on /api/status.
+        stream = packet.get('stream_id')
+        if not stream:
+            raise ValueError('视觉接口缺少流标识，无法核对分辨率')
+        if stream != self.size_stream:
+            with urlopen(urljoin(self.url, '/api/status'), timeout=1.) as response:
+                status = json.loads(response.read(1024 * 1024))
+            if status.get('stream_id') != stream:
+                raise ValueError('相机流已切换，无法核对分辨率')
+            self.size = checked_resolution(status.get('resolution'))
+            self.size_stream = stream
+        return self.size
 
     def snapshot(self):
         request = Request(self.url, headers={'Accept': 'application/json', 'Cache-Control': 'no-cache'})
@@ -83,6 +138,7 @@ class TagReader:
         if (not isinstance(frame_id, str) or not frame_id or len(frame_id) > 120
                 or type(stamp) is not int or stamp < 0):
             raise ValueError('Tag 接口需返回 frame_id、timestamp_us 和 tags')
+        size = self.resolution(packet, board)
         detections = []
         for tag in tags:
             if type(tag.get('id')) is not int:
@@ -96,19 +152,22 @@ class TagReader:
                     point = None
             else:
                 point = tag.get('position_mm')
-            detections.append((tag['id'], xyz(point) if point is not None else None))
-        return frame_id, stamp, detections
+            corners = tag.get('corners_px')
+            edge = near_edge(corners, size)
+            position = xyz(point) if point is not None and not edge else None
+            detections.append((tag['id'], Observation(frame_id, stamp, position, corners, size, edge)))
+        return frame_id, stamp, detections, size
 
     def read(self, tag_id):
         return self.select(tag_id, self.snapshot())
 
     @staticmethod
     def select(tag_id, snapshot):
-        frame_id, stamp, detections = snapshot
-        matches = [position for detected, position in detections if detected == tag_id]
+        frame_id, stamp, detections, size = snapshot
+        matches = [obs for detected, obs in detections if detected == tag_id]
         if len(matches) > 1:
             raise ValueError(f'同一帧发现多个 ID 为 {tag_id} 的 tag')
-        return frame_id, stamp, matches[0] if matches else None
+        return matches[0] if matches else Observation(frame_id, stamp, None, resolution=size)
 
 
 def detection_events(response, stopped):
@@ -213,7 +272,7 @@ class TagStream(TagReader):
     def receive(self):
         request = Request(self.url, headers={'Accept': 'text/event-stream', 'Cache-Control': 'no-cache'})
         try:
-            with urlopen(request, timeout=1.5) as response:
+            with urlopen(request, timeout=TAG_WAIT) as response:
                 if response.headers.get_content_type() != 'text/event-stream':
                     raise ValueError('接口未返回 text/event-stream')
                 previous = None
@@ -266,7 +325,7 @@ class TagStream(TagReader):
 
 
 def settings_for(body):
-    tag_id, count, step = body.get('tag_id'), body.get('pairs', MIN_QUADRATIC_PAIRS), body.get('step_mm', 30.)
+    tag_id, count, step = body.get('tag_id'), body.get('pairs', DEFAULT_PAIRS), body.get('step_mm', 30.)
     if type(tag_id) is not int or tag_id < 0:
         raise ValueError('请输入要标定的 tag ID')
     if type(count) is not int or not MIN_PAIRS <= count <= MAX_PAIRS:
@@ -280,35 +339,46 @@ def settings_for(body):
     pose_source = body.get('pose_source', 'saved')
     if pose_source not in ('saved', 'mocap'):
         raise ValueError('请选择已存标定位姿或实时动捕作为真值')
+    manual_end = body.get('manual_end', False)
+    if type(manual_end) is not bool:
+        raise ValueError('末端姿态选项无效')
     return dict(tag_id=tag_id, pairs=count, step_mm=step, pose_source=pose_source,
+                manual_end=manual_end,
                 reference_tolerance_ticks=tolerance,
                 tag_offset_body_mm=xyz(offset).tolist() if offset is not None else None)
 
 
+def sampling_reference(record):
+    reference = record['reference']
+    if not record['settings'].get('manual_end'):
+        return reference
+    end = record.get('end_ticks')
+    if not isinstance(end, list) or len(end) != 2 or any(type(t) is not int for t in end):
+        raise ValueError('缺少本轮腕旋转和夹爪回读，请重新标定')
+    origin = reference['origin']
+    return dict(reference, origin=dict(origin, fixed_ticks=[origin['fixed_ticks'][0], *end]))
+
+
 def stable_tag(frames):
-    recent = deque(maxlen=8)
-    seen = False
-    for frame, stamp, point in frames:
-        recent.append(point)
-        seen |= point is not None
-        if len(recent) < 5:
+    recent = deque()
+    seen = edge = False
+    for obs in frames:
+        edge |= obs.edge
+        if obs.point is None:
+            recent.clear()
             continue
-        window = list(recent)[-5:]
-        misses = sum(value is None for value in recent)
-        if all(value is not None for value in window) and misses <= 1:
+        seen = True
+        if recent and obs.stamp - recent[-1].stamp > STALE_SECONDS * 1e6:
+            recent.clear()
+        recent.append(obs)
+        while len(recent) > 5 and obs.stamp - recent[1].stamp >= TAG_STABLE_US:
+            recent.popleft()
+        if len(recent) >= 5 and obs.stamp - recent[0].stamp >= TAG_STABLE_US:
+            window = np.array([row.point for row in recent])
             center = np.median(window, axis=0)
             if np.max(np.linalg.norm(window - center, axis=1)) <= 2.:
-                return 'visible', (frame, stamp, center)
-        if not seen:
-            break
-        if len(recent) == recent.maxlen:
-            if misses >= 3:
-                break
-            detected = np.asarray([value for value in recent if value is not None])
-            deviation = np.linalg.norm(detected - np.median(detected, axis=0), axis=1)
-            if np.count_nonzero(deviation > 2.) >= 3:
-                break
-    return ('unstable' if seen else 'missing'), None
+                return 'visible', obs._replace(point=center)
+    return ('edge' if edge else 'unstable' if seen else 'missing'), None
 
 
 def visibility_risk(candidates, samples, history, pairs):
@@ -324,6 +394,19 @@ def visibility_risk(candidates, samples, history, pairs):
     influence = np.exp(-.5 * (distances / 85.) ** 2)
     blocked = np.isin(results, UNUSABLE_VISIBILITY)
     return (.3 + influence @ blocked) / (1. + influence.sum(axis=1))
+
+
+def view_novelty(pairs, distances):
+    if not all(row.get('corners_px') is not None and row.get('resolution') for row in pairs):
+        return np.zeros(len(distances))
+    uv = np.mean([row['corners_px'] for row in pairs], axis=1) / np.array([row['resolution'] for row in pairs])
+    z = np.array([row['vision_xyz_mm'][2] for row in pairs])
+    views = np.column_stack((uv * 6., (z-z.min()) / max(25., np.ptp(z)/6.)))
+    neighbors = np.argsort(distances, axis=1)[:, :4]
+    weights = np.maximum(np.take_along_axis(distances, neighbors, axis=1), 1.) ** -2
+    estimated = np.sum(views[neighbors] * weights[:, :, None], axis=1) / weights.sum(axis=1)[:, None]
+    gaps = np.linalg.norm(estimated[:, None] - views, axis=2).min(axis=1)
+    return np.minimum(gaps, 1.5)
 
 
 def yaw_bands(samples):
@@ -366,6 +449,7 @@ def load_vision(path):
     if not isinstance(record, dict) or record.get('version') != VERSION or not isinstance(record.get('pairs'), list):
         raise ValueError('视觉标定文件格式无效')
     settings = settings_for(record['settings'])
+    sampling_reference(record)
     history = record.get('visibility', {})
     if (not isinstance(history, dict) or any(not key.isdecimal() or value not in (*UNUSABLE_VISIBILITY, 'visible')
                                              for key, value in history.items())):
@@ -379,6 +463,8 @@ def load_vision(path):
             or reference.get('coordinate_frame') not in ('mocap_world', 'legacy_rotated_z_180')):
         raise ValueError('视觉标定缺少匹配的机械臂参考系')
     for row in record['pairs']:
+        if 'corners_px' in row and near_edge(row['corners_px'], row.get('resolution')):
+            raise ValueError('视觉配对含有贴边角点')
         xyz(row['vision_xyz_mm'])
         xyz(row['arm_xyz_mm'])
         Rotation.from_quat(row['body_to_arm_xyzw'])
@@ -425,8 +511,20 @@ class VisionControl(MocapMotion):
         except (OSError, ValueError, KeyError, TypeError) as exc:
             self.error = str(exc)
 
-    def current_record(self, reference):
-        return self.record if self.record and self.record['reference'] == reference else None
+    def current_record(self, reference, capture):
+        record = self.record
+        if not record or record['reference'] != reference:
+            return None
+        if record['settings'].get('pose_source') == 'mocap':
+            if record.get('mocap_origin') != capture.get('mocap_origin'):
+                return None
+            if record.get('mocap_origin') and not record['settings'].get('translated_origin'):
+                return None
+        return record
+
+    def needs_restart(self, record):
+        return bool(record and not record.get('model') and not self.arm.simulate
+                    and any('corners_px' not in row for row in record['pairs']))
 
     def saved_samples(self, reference):
         dataset = self.yaw.dataset
@@ -442,9 +540,10 @@ class VisionControl(MocapMotion):
         with self.lock, self.yaw.lock:
             capture, planar = self.yaw.planar_reference()
             reference = calibration_reference(capture)
-            record = self.current_record(reference)
+            record = self.current_record(reference, capture)
             configured = bool(self.reader or self.arm.simulate)
-            model_ready = bool(planar and self.yaw.model and self.yaw.model['reference'] == reference)
+            model_ready = bool(planar and self.yaw.model and self.yaw.model['reference'] == reference
+                               and not self.yaw.extension_pending())
             workspace = self.workspace_for(record, capture, planar) if model_ready and record and record.get('model') else None
             center = follow_error = None
             if workspace:
@@ -455,6 +554,10 @@ class VisionControl(MocapMotion):
                 if not isinstance(self.feedback_reader, TagStream) and follow_error is None:
                     follow_error = '飞机实时追踪需要 SSE 检测流 /api/detections/stream'
             samples_ready = len(self.saved_samples(reference)) >= MIN_PAIRS
+            last = next((row for i, row in reversed(list(enumerate(record['pairs'])))
+                         if i not in record.get('rejected_pairs', [])), {}) if record else {}
+            mounted = capture.get('mocap_origin') if capture else None
+            shift = float(np.linalg.norm(np.subtract(mounted['position'], capture['origin']['position']))) if mounted else None
             with self.arm.lock:
                 self.yaw.release_disconnected()
                 tracking = bool(self.lease and self.lease == self.yaw.token)
@@ -472,6 +575,11 @@ class VisionControl(MocapMotion):
                             aircraft_center_mm=center, aircraft_offset_mm=AIRCRAFT_OFFSET_MM,
                             aircraft_error=follow_error,
                             pose_sources=['saved', 'mocap'],
+                            origin_shift_mm=shift, needs_restart=self.needs_restart(record),
+                            end_ticks=record.get('end_ticks') if record else None,
+                            current_end_ticks=[self.arm.joints[i]['ticks'] for i in FIXED],
+                            edge_margin_px=EDGE_PX, corners_px=last.get('corners_px'), resolution=last.get('resolution'),
+                            edge_skipped=list(record.get('visibility', {}).values()).count('edge') if record else 0,
                             settings=record['settings'] if record else None,
                             pairs=len(record['pairs']) - len(record.get('rejected_pairs', [])) if record else 0,
                             rejected_pairs=len(record.get('rejected_pairs', [])) if record else 0,
@@ -500,15 +608,22 @@ class VisionControl(MocapMotion):
             samples = self.saved_samples(reference)
             if len(samples) < MIN_PAIRS:
                 raise ValueError('请先完成并保存当前原点的 yaw 切片实测样本')
-            record = self.current_record(reference)
+            settings['translated_origin'] = bool(settings['pose_source'] == 'mocap' and capture.get('mocap_origin'))
+            saved_end = configured_end(capture)
+            if saved_end:
+                settings['manual_end'] = True
+                body = dict(body, manual_end=True)
+            record = self.current_record(reference, capture)
             if record is None or record['settings']['tag_id'] != settings['tag_id'] or body.get('restart') is True:
                 record = dict(version=VERSION, reference=reference, settings=settings, pairs=[], model=None)
                 if settings['pose_source'] == 'mocap':
                     record['mocap_origin'] = capture.get('mocap_origin')
             if record['settings'].get('pose_source', 'saved') != settings['pose_source']:
                 raise ValueError('切换位姿真值来源后，请选择重新标定')
-            if settings['pose_source'] == 'mocap' and record.get('mocap_origin') != capture.get('mocap_origin'):
-                raise ValueError('动捕参考已更新，请选择重新标定')
+            if self.needs_restart(record):
+                raise ValueError('旧配对缺少角点，无法检查边缘，请选择重新标定')
+            if record['settings'].get('manual_end', False) != settings['manual_end']:
+                raise ValueError('改变末端姿态模式后，请选择重新标定')
             if record['model'] is not None:
                 raise ValueError('该视觉标定已完成，需要重新采样时请选择重新标定')
             record = dict(record, settings=settings, validation=None)
@@ -520,7 +635,16 @@ class VisionControl(MocapMotion):
                     raise ValueError('三维视觉采样需要至少三个不同的 yaw 切片，每片至少两个实测候选')
             with self.arm.lock:
                 self.yaw.release_disconnected()
-                ticks = self.yaw.controlled_pose(body, reference)
+                if saved_end:
+                    self.yaw.check_available(body, reference)
+                    if record.get('end_ticks', saved_end) != saved_end:
+                        raise ValueError('末端原点已改变，请重新标定视觉')
+                    verify_end_home(self.arm, saved_end)
+                    record['end_ticks'] = saved_end
+                elif settings['manual_end'] and 'end_ticks' not in record:
+                    self.yaw.check_available(body, reference)
+                    record['end_ticks'] = [self.arm.sample(self.arm.joints[i]) for i in FIXED]
+                ticks = self.yaw.controlled_pose(body, sampling_reference(record))
                 self.session = self.arm.session
                 self.arm.spatial_busy = True
                 self.cancel.clear()
@@ -578,7 +702,7 @@ class VisionControl(MocapMotion):
         stream = MocapStream(self.mocap_url, decode=full_tracker_pose, timeout=2.5, tracker=TRACKER)
         stream.reader.start()
         try:
-            deadline = time.monotonic() + 4.
+            deadline = time.monotonic() + 8.
             revision = 0
             while time.monotonic() < deadline:
                 self.check()
@@ -598,7 +722,8 @@ class VisionControl(MocapMotion):
             stream.reader.join(timeout=.5)
 
     def mocap_sample(self, frame, reference):
-        position, orientation = self.relative_measurement(frame, dict(reference, mocap_origin=self.record.get('mocap_origin')))
+        data = dict(reference, mocap_origin=self.record.get('mocap_origin'))
+        position, orientation = self.relative_measurement(frame, data)
         return dict(position=position.tolist(), quaternion=orientation.as_quat().tolist())
 
     def read_tag(self, sample, reference):
@@ -610,7 +735,7 @@ class VisionControl(MocapMotion):
     def simulated_tag(position, rotation):
         tag = position + rotation.apply([8., -4., 5.])
         camera = Rotation.from_euler('z', -25, degrees=True).apply(tag - [120., -40., 250.])
-        return 'sim-camera', time.monotonic_ns() // 1000, camera
+        return Observation('sim-camera', time.monotonic_ns() // 1000, camera)
 
     def polled_frames(self, sample, reference):
         yield self.read_tag(sample, reference)
@@ -626,18 +751,18 @@ class VisionControl(MocapMotion):
         first = next(frames, None)
         fresh = False
         if first is not None:
-            frame_id, last, _ = first
+            frame_id, last = first.frame_id, first.stamp
             expected = self.record.get('camera_frame')
             if expected is None and self.record['pairs']:
                 expected = self.record['pairs'][0]['frame_id']
             if expected is not None and frame_id != expected:
                 raise ValueError('识别接口的视觉参考系已改变，请重新标定')
-            for current_frame, stamp, position in frames:
-                if current_frame != frame_id or stamp < last:
+            for obs in frames:
+                if obs.frame_id != frame_id or obs.stamp < last or obs.resolution != first.resolution:
                     raise ValueError('识别接口的参考系或帧序发生变化')
-                if stamp > last:
-                    fresh, last = True, stamp
-                    yield frame_id, stamp, position
+                if obs.stamp > last:
+                    fresh, last = True, obs.stamp
+                    yield obs
         if not fresh:
             raise ValueError('识别接口未更新视频帧，请检查 tag 识别程序')
 
@@ -646,7 +771,7 @@ class VisionControl(MocapMotion):
         before = None
         body_sample = sample
         if live:
-            before_ticks, before = self.stable_pose(timeout=POSE_TIMEOUT)
+            before_ticks, before = self.stable_pose(size=8, timeout=MOCAP_WAIT)
             self.yaw.check_fixed(before_ticks, reference)
             if np.max(np.abs(np.subtract(before_ticks, ticks))) > SETTLE_TOLERANCE:
                 return None, None
@@ -654,9 +779,9 @@ class VisionControl(MocapMotion):
         outcome, observation = stable_tag(self.fresh_frames(body_sample, reference))
         if observation is None:
             return outcome, None
-        frame_id, stamp, center = observation
+        frame_id, stamp, center = observation.frame_id, observation.stamp, observation.point
         if before is not None:
-            final_ticks, after = self.stable_pose(after=before['timestamp_us'], size=3, timeout=POSE_TIMEOUT)
+            final_ticks, after = self.stable_pose(after=before['timestamp_us'], size=5, timeout=MOCAP_WAIT)
             after_sample = self.mocap_sample(after, reference)
             if after['timestamp_us'] <= before['timestamp_us'] or not poses_are_stable([body_sample, after_sample]):
                 return None, None
@@ -673,6 +798,8 @@ class VisionControl(MocapMotion):
                     body_to_arm_xyzw=rotation.as_quat().tolist(), ticks=final_ticks,
                     reference_delta_ticks=delta.tolist(), yaw_command_ticks=sample['command_ticks'][0],
                     vision_timestamp_us=stamp, reference_timestamp_us=sample['timestamp_us'])
+        if observation.corners_px is not None:
+            pair.update(corners_px=observation.corners_px, resolution=observation.resolution)
         if before is not None:
             pair.update(mocap_before_timestamp_us=before['timestamp_us'], mocap_timestamp_us=after['timestamp_us'])
         return outcome, pair
@@ -708,6 +835,16 @@ class VisionControl(MocapMotion):
         history = dict(self.record.get('visibility', {}))
         indices = [i for i in range(len(original)) if i not in rejected]
         pairs = [original[i] for i in indices]
+        if self.uses_mocap() and self.record.get('optics'):
+            pairs = [dict(row, optics=self.record['optics']) for row in pairs]
+        if pairs and self.record.get('reference', {}).get('origin', {}).get('quaternion'):
+            origin = Rotation.from_quat(self.record['reference']['origin']['quaternion'])
+            if self.record['reference']['coordinate_frame'] == 'legacy_rotated_z_180':
+                origin = Rotation.from_matrix(LOCAL) * origin
+            attitude = Rotation.from_quat([row['body_to_arm_xyzw'] for row in pairs]) * origin.inv()
+            vertical = attitude.apply([0., 0., 1.])
+            pitch = np.degrees(np.arctan2(-vertical[:, 1], vertical[:, 2]))
+            pairs = [dict(row, origin_pitch_deg=float(angle)) for row, angle in zip(pairs, pitch)]
         if len(original) >= MIN_VALIDATION_PAIRS and len(pairs) < MIN_VALIDATION_PAIRS:
             if diagnostic_only:
                 return
@@ -738,7 +875,8 @@ class VisionControl(MocapMotion):
                     best = min(scores, key=lambda score: score['rms_mm'])
                     raise ValueError(f"留出验证误差过大，最低 RMS {best['rms_mm']:.1f} mm，"
                                      f"该模型最大误差 {best['max_error_mm']:.1f} mm")
-                raise ValueError('当前采样分布不足以通过留出验证')
+                errors = dict.fromkeys(score['error'] for score in validation.values() if 'error' in score)
+                raise ValueError('留出验证失败，' + '，'.join(errors))
         else:
             result = fit_vision(pairs, offset)
         model = dict(result, frame_id=pairs[0]['frame_id'], reference=self.record['reference'],
@@ -751,13 +889,16 @@ class VisionControl(MocapMotion):
         return [row for i, row in enumerate(self.record['pairs']) if i not in rejected]
 
     def sample(self, samples, initial_ticks):
-        reference, settings = self.record['reference'], self.record['settings']
+        reference, settings = sampling_reference(self.record), self.record['settings']
         history = self.record.get('visibility', {})
-        candidates = [row for row in samples if history.get(str(row['timestamp_us'])) not in UNUSABLE_VISIBILITY]
+        visited = {row.get('reference_timestamp_us') for row in self.record['pairs']}
+        candidates = [row for row in samples if row['timestamp_us'] not in visited
+                      and history.get(str(row['timestamp_us'])) not in UNUSABLE_VISIBILITY]
         self.skipped = len(samples) - len(candidates)
         current_ticks = initial_ticks
         dense = settings['pairs'] >= MIN_VALIDATION_PAIRS
-        spacing = 8. if dense else MIN_POINT_DISTANCE
+        extended = settings['pairs'] > 48
+        spacing = 5. if extended else (8. if dense else MIN_POINT_DISTANCE)
         bands = yaw_bands(samples)
         reference_yaws = {row['timestamp_us']: row['command_ticks'][0] for row in samples}
 
@@ -766,7 +907,7 @@ class VisionControl(MocapMotion):
             return self.coverage['ready']
 
         attempt_limit = min(len(candidates), max(MAX_SEARCH_POINTS, 3 * settings['pairs']))
-        pair_limit = min(MAX_PAIRS, settings['pairs'] + 12) if dense else 12
+        pair_limit = min(MAX_PAIRS, settings['pairs'] + (24 if extended else 12)) if dense else 12
         issue = '可重复到达且能稳定识别 tag 的已存位姿不足'
         if self.skipped:
             issue += f'，已跳过 {self.skipped} 个历史不可用位姿'
@@ -778,7 +919,10 @@ class VisionControl(MocapMotion):
                 counts, self.coverage = yaw_coverage(pairs, bands, reference_yaws)
             coverage_ready = not dense or self.coverage['ready']
             raw_count = len(self.record['pairs'])
-            if coverage_ready and len(pairs) >= settings['pairs'] and raw_count != last_fit_count:
+            due = not extended or not last_fit_count or raw_count >= last_fit_count + 8
+            final = attempt == attempt_limit or len(pairs) >= pair_limit or not candidates
+            if coverage_ready and len(pairs) >= settings['pairs'] and raw_count != last_fit_count and (due or final):
+                self.progress = f'正在进行空间留出验证 · {len(pairs)} 个有效配对'
                 last_fit_count = raw_count
                 try:
                     self.fit(coverage_check=coverage_check if dense else None)
@@ -790,7 +934,7 @@ class VisionControl(MocapMotion):
                         coverage_ready = self.coverage['ready']
                 else:
                     return
-            if attempt == attempt_limit or len(pairs) >= pair_limit or not candidates:
+            if final:
                 break
             history = self.record.get('visibility', {})
             risk = visibility_risk(candidates, samples, history, pairs)
@@ -813,7 +957,14 @@ class VisionControl(MocapMotion):
                     if len(pairs) >= 4 and alternate:
                         options = alternate
                 if not options:
+                    if extended and coverage_ready and len(pairs) >= settings['pairs'] and raw_count != last_fit_count:
+                        return self.fit(coverage_check=coverage_check)
                     break
+                if extended and coverage_ready and len(pairs) >= 12:
+                    # Prefer gaps in the visible volume. Approximate image and depth
+                    # only for ranking, never as acceptance criteria or motion targets.
+                    cost -= view_novelty(pairs, distances)
+                    cost += 1.5 * risk
                 vicinity = nearest if dense else distances[:, 0]
                 radius = max(30., settings['step_mm']) if dense else settings['step_mm']
                 spread = nearest
@@ -834,7 +985,9 @@ class VisionControl(MocapMotion):
             else:
                 index = int(np.argmin(cost))
             sample = candidates.pop(index)
-            self.progress = f'正在重访已标定位姿 · 第 {attempt + 1} 个位置'
+            if settings.get('manual_end'):
+                sample = dict(sample, ticks=[*sample['ticks'][:len(DRIVEN)], *self.record['end_ticks']])
+            self.progress = f'有效 {len(pairs)}/{settings["pairs"]} · 第 {attempt + 1} 个候选位置'
             ticks = self.move(sample, reference)
             if ticks is not None:
                 current_ticks = ticks
@@ -868,9 +1021,15 @@ class VisionControl(MocapMotion):
                 reference = self.record['reference']
                 baseline = samples[0]
                 if pending_save:
-                    _, observed = self.stable_pose(timeout=POSE_TIMEOUT)
+                    _, observed = self.stable_pose(size=8, timeout=MOCAP_WAIT)
                     baseline = self.mocap_sample(observed, reference)
-                frame, _, _ = next(self.fresh_frames(baseline, reference))
+                if pending_save and isinstance(self.reader, TagStream):
+                    optics = self.reader.optics()
+                    if self.record['pairs'] and self.record.get('optics') not in (None, optics):
+                        raise ValueError('相机内参或 Tag 尺寸已改变，请重新标定')
+                    if optics:
+                        self.record = dict(self.record, optics=optics)
+                frame = next(self.fresh_frames(baseline, reference)).frame_id
                 if pending_save or self.record.get('camera_frame') != frame:
                     self.save(dict(self.record, camera_frame=frame))
                     pending_save = False
@@ -924,7 +1083,7 @@ class VisionControl(MocapMotion):
         with self.lock, self.yaw.lock:
             capture, planar = self.yaw.planar_reference()
             reference = calibration_reference(capture)
-            record = self.current_record(reference)
+            record = self.current_record(reference, capture)
             if not planar or not record or not record.get('model'):
                 raise ValueError('请先完成视觉对齐标定')
             return record, self.workspace_for(record, capture, planar)
@@ -935,17 +1094,25 @@ class VisionControl(MocapMotion):
 
     def live_tag(self):
         with self.lock, self.yaw.lock:
-            record, workspace = self.workspace_snapshot()
+            record = self.record
+            workspace = None
+            if record and record.get('model'):
+                capture, planar = self.yaw.planar_reference()
+                record = self.current_record(calibration_reference(capture), capture)
+                if record and planar:
+                    workspace = self.workspace_for(record, capture, planar)
+            tag_id = record['settings']['tag_id'] if record else 0
             tracking = bool(self.lease and self.lease == self.yaw.token)
-            if tracking and self.follow_state is not None:
-                return dict(key=workspace.key, pose=None)
-        expected = record['reference']['origin']['fixed_ticks'][1:]
-        if isinstance(self.feedback_reader, TagStream):
-            snapshot = self.feedback_reader.live_snapshot()
-            observation = TagReader.select(record['settings']['tag_id'], snapshot) if snapshot else None
-        elif self.feedback_reader is not None:
-            observation = self.feedback_reader.read(record['settings']['tag_id'])
-        elif self.arm.simulate:
+            following = tracking and self.follow_state is not None
+            reader = self.feedback_reader
+        if workspace:
+            expected = sampling_reference(record)['origin']['fixed_ticks'][1:]
+        if isinstance(reader, TagStream):
+            snapshot = reader.live_snapshot()
+            observation = TagReader.select(tag_id, snapshot) if snapshot else None
+        elif reader is not None:
+            observation = reader.read(tag_id)
+        elif self.arm.simulate and workspace:
             with self.arm.lock:
                 ticks = [self.arm.joints[axis]['ticks'] for axis in DRIVEN]
                 ticks.append(expected[0] if tracking else self.arm.joints[FIXED[0]]['ticks'])
@@ -959,9 +1126,16 @@ class VisionControl(MocapMotion):
                 observation = self.simulated_tag(*self.body_pose(sample, reference))
         else:
             observation = None
-        result = dict(key=workspace.key, pose=None)
+        result = dict(key=workspace.key if workspace else None, pose=None, tag_id=tag_id,
+                      corners_px=None, resolution=None, edge_margin_px=EDGE_PX, edge=False)
         if observation is not None:
-            frame_id, stamp, position = observation
+            frame_id, stamp, position = observation.frame_id, observation.stamp, observation.point
+            result.update(corners_px=observation.corners_px, resolution=observation.resolution,
+                          edge=observation.edge, timestamp_us=stamp)
+            if observation.edge:
+                return dict(result, message=f'Tag 角点距画面边缘不超过 {EDGE_PX} px，已剔除')
+            if not workspace or following:
+                return result
             if frame_id != record['model']['frame_id']:
                 raise ValueError('相机反馈与视觉标定参考系不一致')
             if position is not None:
@@ -977,6 +1151,7 @@ class VisionControl(MocapMotion):
                                                       for tick, goal in zip(fixed, expected))
                 reference_point = workspace.reference_from_tag(tag_arm, ticks if valid else None)
                 result['pose'] = dict(timestamp_us=stamp, vision_xyz_mm=position.tolist(),
+                                      corners_px=observation.corners_px, resolution=observation.resolution,
                                       uvh_mm=workspace.project_arm(tag_arm), reference_uvh_mm=reference_point)
         return result
 
@@ -1003,6 +1178,10 @@ class VisionControl(MocapMotion):
             return result
 
     def follow(self, body):
+        extension = xyz([body.get('extension_mm', AIRCRAFT_OFFSET_MM), body.get('extension_deg', 0.),
+                         body.get('extension_z_mm', 0.)]).tolist()
+        if extension[0] < 0 or abs(extension[1]) > 180:
+            raise ValueError('外伸距离不能为负，旋转角度须在 ±180° 内')
         tag_id, speed = body.get('tag_id', 0), body.get('speed', AIRCRAFT_SPEED)
         acceleration = body.get('acceleration', TRACKING_ACCELERATION)
         if type(tag_id) is not int or tag_id < 0:
@@ -1023,7 +1202,7 @@ class VisionControl(MocapMotion):
             self.lease, self.error = owner['token'], None
             self.follow_stop.clear()
             self.follow_state = dict(state='等待新的飞机 Tag SSE 帧', tag_id=tag_id, speed=speed,
-                                     acceleration=acceleration, tag_xyz_mm=None, target_xyz_mm=None,
+                                     acceleration=acceleration, extension=extension, tag_xyz_mm=None, target_xyz_mm=None,
                                      command_ticks=None, lookup_ms=None, receive_to_send_ms=None)
             default_yaw = record['reference']['origin']['fixed_ticks'][0]
             with stream.ready:
@@ -1059,11 +1238,12 @@ class VisionControl(MocapMotion):
                             state = '飞机 Tag 帧时间戳回退，请检查相机并重新启用追踪'
                         else:
                             last_frame = frame_key
-                            frame_id, _, tag = TagReader.select(tag_id, snapshot)
+                            observed = TagReader.select(tag_id, snapshot)
+                            frame_id, tag = observed.frame_id, observed.point
                             if tag is None:
                                 state = f'未检测到飞机 Tag {tag_id}'
                             else:
-                                target = aircraft.target(tag)
+                                target = aircraft.target(tag, self.follow_state['extension'])
                 except ValueError as exc:
                     state = str(exc)
 
