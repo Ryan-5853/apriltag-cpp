@@ -2,6 +2,12 @@
 
 板卡主程序位于 [apriltag-cpp/](apriltag-cpp/)。它通过 USB V4L2 相机识别 `tag36h11`，计算毫米位姿，并通过 Web UI、HTTP 和 SSE 输出坐标。Web UI 提供视频预览、相机设置、性能测试、系统日志、位置闭环、SO-ARM101 机械臂追踪和标定工作台。位置与速度闭环在板端计算，通过 MAVLink 与 PX4 通信。
 
+## 2026-12-24 板卡同步
+
+板端源码来自 `/opt/apriltag-cpp`。[板卡归档](calibration/board-32.100/) 包含实际使用的两个 systemd 单元、config.json、arm-settings.json 和 arm-recovery.json。运行表、相机内参和标定状态与 12 月 17 日归档一致。
+
+目标为 Tag 0，高度范围 270–600 mm。自动抓取已配置，抓取后采用半自动模式，保存了 5 个示教点和「抓取到槽1」轨迹。恢复前请停止服务，备份原配置，核对设备、标定实例和运动范围。config.json、arm-runtime.json 和 arm-recovery.json 在板端位于同一目录。保留 arm_only_control=true，飞控串口配置仍在文件中。服务单元使用 build-orangepi 目录，安装前核对可执行文件路径。
+
 ## 2026-12-17 板卡版本
 
 当前 [Orange Pi Web UI](http://192.168.32.100:5001/) 使用 `apriltag-cpp.service`，工作目录为 `/opt/apriltag-cpp`，可执行文件为 `build-orangepi/apriltag-cpp`。标准安装脚本构建到 `build/apriltag-cpp`。机械臂标定服务 `aptag-arm-calibration.service` 按需启动。
