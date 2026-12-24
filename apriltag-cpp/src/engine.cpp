@@ -24,6 +24,12 @@ class Engine {
     std::vector<std::unique_ptr<Vision>> visions_;std::unique_ptr<ParallelDetection> pipeline_;
     std::unique_ptr<JpegDecoder> jpeg_decoder_;
     std::unique_ptr<LandingControl> landing_;
+    json controlStatus() const {
+        if(landing_)return landing_->status();
+        const bool disabled=cfg_.j.value("arm_only_control",false);
+        return {{"enabled",false},{"valid",false},{"active",false},{"holding",false},{"disabled",disabled},
+                {"message",disabled?"机械臂专用模式，MAVLink 和位置闭环已停用":"摄像头已停止；控制关闭"}};
+    }
     std::unique_ptr<ArmControl> arm_;
     json arm_config_;
     std::atomic<bool> stop_{true};std::atomic<int> failed_{0};
@@ -177,7 +183,7 @@ class Engine {
             for(size_t i=0;i<r->count;++i){const auto& t=r->tags[i];if(!t.has_pose)continue;
                 auto p=cameraToPad(lc,{t.translation[0],t.translation[1],t.translation[2]});
                 for(auto* packet:{&coordinates,&status})(*packet)["tags"][i]["tag_in_pad"]={{"unit","mm"},{"xyz",p},{"extrinsics_confirmed",lc.at("extrinsics_confirmed")}};
-                if(t.id!=lc.at("target_tag_id").get<int>())continue;
+                if(!landing_||t.id!=lc.at("target_tag_id").get<int>())continue;
                 ++target_count;
                 auto measured=aircraftPose(t);observation.visual_rpy_deg={measured.rpy_deg[0],measured.rpy_deg[1],measured.rpy_deg[2]};
                 observation.visual_attitude_valid=!measured.singular&&!t.approximate;
@@ -203,7 +209,8 @@ class Engine {
                 }
             }
             if(target_count>1){observation.valid=false;observation.fault=true;observation.reason="检测到重复目标 ID，无法确定飞机";}
-            landing_->observe(observation);auto control=landing_->status();coordinates["landing"]=control;status["landing"]=control;
+            if(landing_)landing_->observe(observation);
+            auto control=controlStatus();coordinates["landing"]=control;status["landing"]=control;
             for(auto* packet:{&coordinates,&status}){
                 (*packet)["capture"]["timestamp_reference"]=format_.value("timestamp_reference","driver_defined");
                 (*packet)["capture_timing"]["timestamp_reference"]=format_.value("timestamp_reference","driver_defined");
@@ -216,9 +223,12 @@ class Engine {
             uint64_t publishing=nowNs();coordinates["coordinates_ready_monotonic_ns"]=r->ready_ns;coordinates["published_monotonic_ns"]=publishing;
             if(r->meta.monotonic&&publishing>=r->meta.driver_ns)coordinates["driver_to_output_ms"]=(publishing-r->meta.driver_ns)/1e6;
             coordinates["publication_deadline_monotonic_ns"]=completed->deadline;
+            std::string target_text;
+            uint64_t expires=0;
+            if(shared_.target_clients.load()>0)target_text=arm_->targetPacket(*r,nowNs(),expires).dump();
             auto coordinate_text=coordinates.dump(),status_text=status.dump();
             if(nowNs()+250000>=completed->deadline){++expired_before_publish_;continue;}
-            last_publication_ns_=nowNs();publishPackets(shared_,coordinate_text,status_text);last_frame=r->meta.id;++published_;
+            last_publication_ns_=nowNs();publishPackets(shared_,coordinate_text,status_text,target_text,expires);last_frame=r->meta.id;++published_;
             uint64_t published=nowNs();last_publication_ns_=published;if(published>completed->deadline)++publish_overruns_;Sample s=sampleFor(r->meta);s.values[OutputMs]=(published-start)/1e6;s.values[ResultOrderMs]=(start-r->ready_ns)/1e6;
             if(r->meta.monotonic&&r->meta.driver_ns&&published>=r->meta.driver_ns)s.values[DriverOutputMs]=(published-r->meta.driver_ns)/1e6;
             profiler_.record(OutputStream,s,start);
@@ -271,8 +281,10 @@ public:
                 lane_cpus_.push_back(group);lane_threads_.push_back(threads);visions_.push_back(std::make_unique<Vision>(Config(config)));
             }
             // MAVLink and the position loop run together in the control worker.
-            if(cfg_.bind)bindThread(0,{cfg_.control_cpu});
-            landing_=std::make_unique<LandingControl>(cfg_.j);
+            if(!cfg_.j.at("arm_only_control").get<bool>()){
+                if(cfg_.bind)bindThread(0,{cfg_.control_cpu});
+                landing_=std::make_unique<LandingControl>(cfg_.j);
+            }
             discovery_ms_=0;discovery_id_=0;published_=0;expired_before_publish_=0;publish_overruns_=0;frame_pool_drops_=0;last_publication_ns_=0;last_preview_frame_=0;preview_count_=0;preview_overlay_count_=0;preview_detection_age_ms_=-1;preview_tag_count_=-1;
             discovery_cpus_.clear();recovery_cpus_.clear();
             recovery_since_=1;last_roi_observation_=0;discovery_tid_=0;
@@ -331,7 +343,7 @@ public:
         if(shared_.running&&pipeline_&&nowNs()-last_publication_ns_.load()>250000000){
             json status={{"running",true},{"deadline_starved",true},{"message","等待满足发布截止时间的检测结果"},{"config",cfg_.publicJson()},
                 {"tags",json::array()},{"fps",0},{"frame_id",nullptr},{"runtime",runtime_},{"coordinate_unit","mm"},{"coordinate_schema_version",2},
-                {"detection_pipeline",pipelineStats()},{"landing",landing_->status()}};
+                {"detection_pipeline",pipelineStats()},{"landing",controlStatus()}};
             previewStatus(status);
             discoveryStatus(status);
             status["draw_ms"]=shared_.preview_clients>0?draw_ms_.load():0;status["encode_ms"]=shared_.preview_clients>0?encode_ms_.load():0;
@@ -347,6 +359,7 @@ public:
             arm_->emergencyHome();
             return arm_->status();
         }
+        if(action=="arm_recovery")return arm_->recovery(req.at("body"));
         if(action=="arm_status")return arm_->status();
         if(action=="arm_slice")return arm_->slice(req.at("index").get<int>());
         if(action=="arm_install"){
@@ -383,9 +396,9 @@ public:
             arm_config_=std::move(next);
             return arm_->status();
         }
-        if(action=="control_status")return landing_?landing_->status():json{{"enabled",false},{"valid",false},{"active",false},{"holding",false},{"message","摄像头已停止；控制关闭"}};
+        if(action=="control_status")return controlStatus();
         if(action=="control_start"||action=="control_stop"){
-            if(!landing_){if(action=="control_stop")return {{"enabled",false}};throw std::runtime_error("请先启动摄像头");}
+            if(!landing_){if(action=="control_stop")return controlStatus();throw std::runtime_error(controlStatus().at("message").get<std::string>());}
             landing_->enable(action=="control_start");return landing_->status();
         }
         if(action=="camera_start"){start();return {{"ok",true}};}

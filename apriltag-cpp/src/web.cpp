@@ -119,14 +119,14 @@ static json importArmWorkflow(const std::string& runtime,const std::string& web,
     }
     return rpc(runtime,{{"action","arm_install"},{"staged_table",table}});
 }
-static void waitPacket(Shared& s,uint64_t sequence,bool preview){
-    uint64_t end=nowNs()+1000000000ULL;timespec until{time_t(end/1000000000ULL),long(end%1000000000ULL)};
+static void waitPacket(Shared& s,uint64_t sequence,bool preview,uint64_t timeout=1000000000ULL){
+    uint64_t end=nowNs()+timeout;timespec until{time_t(end/1000000000ULL),long(end%1000000000ULL)};
     while(!s.shutdown&&(preview?s.preview_seq:s.coordinate_seq)==sequence){int rc=pthread_cond_timedwait(&s.packet_cv,&s.packet_mu,&until);if(rc==EOWNERDEAD)pthread_mutex_consistent(&s.packet_mu);else if(rc)break;}
 }
 
-static auto resultStream(Shared& shared, std::atomic<int>& clients, const char* event) {
+static auto resultStream(Shared& shared, std::atomic<int>& clients, const char* event,bool target=false) {
     const std::string event_header = std::string("\nevent: ")+event+"\ndata: ";
-    return [&shared,&clients,event,event_header](const httplib::Request&, httplib::Response& res) {
+    return [&shared,&clients,event,event_header,target](const httplib::Request&, httplib::Response& res) {
         constexpr int client_limit = 4;
         if (clients.fetch_add(1) >= client_limit) {
             --clients;
@@ -137,14 +137,17 @@ static auto resultStream(Shared& shared, std::atomic<int>& clients, const char* 
         res.set_header("X-Accel-Buffering","no");
         // cpp-httplib 0.10.x disables compression for this exact MIME type.
         res.set_chunked_content_provider("text/event-stream",
-            [&shared,event_header,seq=uint64_t{0},packet=std::string{},message=std::string{}]
+            [&shared,event_header,target,seq=uint64_t{0},packet=std::string{},message=std::string{}]
             (size_t, httplib::DataSink& sink) mutable {
                 {
                     PacketLock lock(shared);
-                    waitPacket(shared,seq,false);
+                    waitPacket(shared,seq,false,target?100000000ULL:1000000000ULL);
                     if (!shared.shutdown && shared.coordinate_seq != seq) {
                         seq = shared.coordinate_seq;
-                        packet.assign(shared.coordinates,shared.coordinate_size);
+                        if (!target) packet.assign(shared.coordinates,shared.coordinate_size);
+                        else if (shared.target_size && nowNs()<shared.target_expires)
+                            packet.assign(shared.target,shared.target_size);
+                        else packet.clear();
                     } else {
                         packet.clear();
                     }
@@ -154,6 +157,8 @@ static auto resultStream(Shared& shared, std::atomic<int>& clients, const char* 
                     return true;
                 }
                 constexpr char heartbeat[] = ": heartbeat\n\n";
+                if (target && packet.empty())
+                    packet=R"({"valid":false,"frame_id":null,"stamp_ns":null,"tag_id":null,"tag_xyz_mm":null,"yaw_error_deg":null,"yaw_ok":false})";
                 if (packet.empty()) return sink.write(heartbeat,sizeof(heartbeat)-1);
                 message = "id: ";
                 message += std::to_string(seq);
@@ -293,7 +298,7 @@ int runWeb(Shared& shared,const std::string& runtime,const std::string& web,cons
     RuntimeDiagnostics diagnostics;
     std::atomic<int> detection_clients{0};
     constexpr size_t workflow_limit=64*1024*1024;
-    httplib::Server server;server.new_task_queue=[](){return new httplib::ThreadPool(14);};server.set_payload_max_length(workflow_limit);server.set_read_timeout(5);server.set_write_timeout(3);server.set_tcp_nodelay(true);
+    httplib::Server server;server.new_task_queue=[](){return new httplib::ThreadPool(18);};server.set_payload_max_length(workflow_limit);server.set_read_timeout(5);server.set_write_timeout(3);server.set_tcp_nodelay(true);
     std::mutex arm_import;
     std::mutex arm_mode;
     server.set_exception_handler([](const httplib::Request&,httplib::Response& res,auto&& error){
@@ -374,7 +379,12 @@ int runWeb(Shared& shared,const std::string& runtime,const std::string& web,cons
             json request={{"action",action}};if(action=="config"||action=="arm_config")request["config"]=body;if(action=="test_start")request["duration_s"]=body.value("duration_s",30.);
             std::unique_lock<std::mutex> import_lock(arm_import,std::defer_lock);
             std::unique_lock<std::mutex> mode_lock(arm_mode,std::defer_lock);
-            if(action=="arm_start"){
+            if(action=="arm_recovery") {
+                if(!req.has_header("Content-Type")||req.get_header_value("Content-Type").find("application/json")!=0)
+                    throw std::runtime_error("需要 JSON");
+                request["body"]=body;
+            }
+            if(action=="arm_start"||(action=="arm_recovery"&&(body.value("op","")=="teach"||body.value("op","")=="writeProtection"))){
                 mode_lock.lock();
                 if(calibrationRunning()){
                     reply(res,{{"error","请先停止机械臂标定服务"}},409);
@@ -391,6 +401,7 @@ int runWeb(Shared& shared,const std::string& runtime,const std::string& web,cons
     };};
     server.Post("/api/config",command("config"));server.Post("/api/camera/start",command("camera_start"));server.Post("/api/camera/stop",command("camera_stop"));
     server.Post("/api/control/start",command("control_start"));server.Post("/api/control/stop",command("control_stop"));
+    server.Post("/api/arm/recovery",command("arm_recovery"));
     server.Post("/api/arm/config",command("arm_config"));
     server.Post("/api/arm/clear",command("arm_clear"));
     server.Post("/api/arm/start",command("arm_start"));server.Post("/api/arm/stop",command("arm_stop"));
@@ -398,6 +409,7 @@ int runWeb(Shared& shared,const std::string& runtime,const std::string& web,cons
     server.Post("/api/arm/grasp",command("arm_grasp"));
     server.Post("/api/arm/release",command("arm_release"));
     server.Post("/api/performance/start",command("test_start"));server.Post("/api/performance/stop",command("test_stop"));
+    server.Get("/api/arm/target/stream",resultStream(shared,shared.target_clients,"target",true));
     server.Get("/api/coordinates/stream",resultStream(shared,shared.coordinate_clients,"coordinates"));
     server.Get("/api/detections/stream",resultStream(shared,detection_clients,"detections"));
     server.Get("/video_feed",[&](const auto&,httplib::Response& res){

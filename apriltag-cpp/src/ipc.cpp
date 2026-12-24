@@ -10,7 +10,7 @@
 #include <unistd.h>
 
 namespace apt {
-static constexpr uint64_t Magic=0x4150544147435053ULL;
+static constexpr uint64_t Magic=0x4150544147435054ULL;
 SharedMap::SharedMap(const std::string& path,bool create){
     fd_=open(path.c_str(),O_RDWR|O_CLOEXEC|(create?O_CREAT:0),0600);if(fd_<0)throw std::runtime_error("Cannot open shared memory");
     if(create&&ftruncate(fd_,sizeof(Shared)))throw std::runtime_error("Cannot size shared memory");
@@ -21,9 +21,12 @@ SharedMap::SharedMap(const std::string& path,bool create){
 }
 SharedMap::~SharedMap(){if(ptr)munmap(ptr,sizeof(Shared));if(fd_>=0)::close(fd_);}
 PacketLock::PacketLock(Shared& s):s_(s){int rc=pthread_mutex_lock(&s.packet_mu);if(rc==EOWNERDEAD)pthread_mutex_consistent(&s.packet_mu);else if(rc)throw std::runtime_error("Shared packet lock failed");}
-void publishPackets(Shared& s,const std::string& coordinates,const std::string& status){
+void publishPackets(Shared& s,const std::string& coordinates,const std::string& status,const std::string& target,uint64_t expires){
     if(coordinates.size()>CoordinatesCapacity||status.size()>StatusCapacity)throw std::runtime_error("Result packet exceeds fixed capacity");
     {PacketLock l(s);std::memcpy(s.coordinates,coordinates.data(),coordinates.size());s.coordinate_size=coordinates.size();++s.coordinate_seq;
+     s.target_size=target.size()<=sizeof(s.target)?target.size():0;
+     s.target_expires=expires;
+     std::memcpy(s.target,target.data(),s.target_size);
      std::memcpy(s.status,status.data(),status.size());s.status_size=status.size();}pthread_cond_broadcast(&s.packet_cv);
 }
 void publishJpeg(Shared& s,const std::vector<uchar>& jpeg){if(jpeg.size()>JpegCapacity)return;{PacketLock l(s);std::memcpy(s.jpeg,jpeg.data(),jpeg.size());s.jpeg_size=jpeg.size();++s.preview_seq;}pthread_cond_broadcast(&s.packet_cv);}

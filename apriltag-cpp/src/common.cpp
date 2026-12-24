@@ -40,7 +40,7 @@ Config::Config(json in){
     j={{"camera_index",0},{"width",640},{"height",480},{"fps",400},{"detector_threads",3},{"jpeg_quality",80},
        {"preview_fps",15},{"roi_full_scan_interval",10},{"calibrated",false},{"roi_enabled",true},{"tag_size_m",.05},
        {"fx",640.},{"fy",640.},{"cx",320.},{"cy",240.},{"quad_decimate",3.},{"capture_format","YUY2"},
-       {"distortion",{0.,0.,0.,0.,0.}},{"bind_cores",true},{"realtime_scheduling",false},
+       {"distortion",{0.,0.,0.,0.,0.}},{"arm_only_control",false},{"bind_cores",true},{"realtime_scheduling",false},
        {"capture_cpu",2},{"detect_cpu",3},{"publish_cpu",7},{"preview_cpu",1},{"control_cpu",7},{"worker_cpus",{4,5,6}},{"web_cpus",{0,1}},
        {"roi_margin_scale",1.0},{"background_discovery",false},{"discovery_cpu",1},{"discovery_worker_cpus",json::array()},
        {"exposure_mode","manual"},{"exposure_ms",1.0},{"exposure_dynamic_framerate","off"},
@@ -69,7 +69,7 @@ Config::Config(json in){
     preview_overlay_timeout_ms=number(j,"preview_overlay_timeout_ms",10,1000);
     preview_fps=integer(j,"preview_fps",1,30);full_interval=integer(j,"roi_full_scan_interval",1,30);
     roi_margin_scale=number(j,"roi_margin_scale",1,4);
-    for(const char* k:{"calibrated","roi_enabled","bind_cores","realtime_scheduling","background_discovery"})if(!j[k].is_boolean())throw std::runtime_error(std::string(k)+" must be boolean");
+    for(const char* k:{"calibrated","roi_enabled","arm_only_control","bind_cores","realtime_scheduling","background_discovery"})if(!j[k].is_boolean())throw std::runtime_error(std::string(k)+" must be boolean");
     calibrated=j["calibrated"];roi=j["roi_enabled"];bind=j["bind_cores"];realtime=j["realtime_scheduling"];
     background=j["background_discovery"];
     exposure_mode=j["exposure_mode"].get<std::string>();exposure_dynamic=j["exposure_dynamic_framerate"].get<std::string>();exposure_ms=number(j,"exposure_ms",.1,500);

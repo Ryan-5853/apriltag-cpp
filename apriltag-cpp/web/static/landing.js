@@ -106,7 +106,7 @@ const controlStop = document.getElementById('controlStop');
 let controlState = null, controlPending = false, controlRevision = 0, controlCameraOnline = false;
 
 function updateControlButtons() {
-  controlStart.disabled = controlPending || !controlCameraOnline || !controlState || controlState.enabled;
+  controlStart.disabled = controlPending || !controlCameraOnline || !controlState || controlState.disabled === true || controlState.enabled;
   // If state is unknown, still allow a stop request.
   controlStop.disabled = controlPending || controlState?.enabled === false;
 }

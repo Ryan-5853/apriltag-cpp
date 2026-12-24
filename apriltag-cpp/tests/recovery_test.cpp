@@ -1,0 +1,203 @@
+// Standalone test, no serial devices. g++ -std=c++17 -Iinclude tests/recovery_test.cpp -o recovery-test
+#include <nlohmann/json.hpp>
+#include <filesystem>
+#include <iostream>
+#include <cassert>
+#include <optional>
+#include <functional>
+#include <algorithm>
+using json=nlohmann::json;
+using ArmPose=std::array<int,5>;
+constexpr uint64_t Millisecond=1000000,LevelPeriod=20*Millisecond;
+constexpr int HomeTolerance=12,ManualSpeed=300,ManualAcceleration=10;
+uint64_t nowNs(){return Millisecond;}
+std::string disk;
+void atomicWrite(std::string,std::string s){disk=s;}
+std::string readFile(std::string){return disk;}
+int poseDistance(ArmPose a,ArmPose b) {
+    int d=0;
+    for(int i=0;i<5;i++) d=std::max(d,std::abs(a[i]-b[i]));
+    return d;
+}
+ArmPose levelGoals(ArmPose,ArmPose b,int,int,bool){return b;}
+struct Serial {
+    ArmPose q{1500,1500,1500,1500,1500},actual=q;
+    ArmPose goals(){return q;}
+    int reads=0;bool busy=false;
+    ArmPose homePositions(){++reads;return actual;}
+    int prepared=0;
+    json torqueStates(){return json::array({1,1,1,1,1});}
+    void prepareAxis(int id,json){q[id-1]=actual[id-1];++prepared;}
+    void relax(int){}
+    bool trySend(ArmPose next){if(busy)return false;q=next;return true;}
+};
+#include "recovery.hpp"
+int main() {
+    Recovery r;json axes;
+    Serial bus;
+    for(int i=0;i<5;i++)axes.push_back({{"calibrated_limits",{1000,2000}},{"min_ticks",500},{"max_ticks",3100}});
+    auto send=[&](json req){r.command(req,"key",axes,r.teaching,&bus);};
+    auto reject=[&](json req){try{send(req);assert(false);}catch(const std::exception&){}};
+    r.teaching=true;r.begin(axes);
+    {
+        Recovery live; Serial sim;
+        live.teaching=true;
+        auto limits=axes;
+        limits[3]["calibrated_limits"]={1019,2961};
+        limits[4]["calibrated_limits"]={1179,2990};
+        live.begin(limits);
+        sim.q=sim.actual={1666,1627,1657,3080,3078};
+        live.command({{"op","recenter"}},"key",limits,true,&sim);
+        for(int n=1;n<=32&&live.running();n++){
+            live.step(sim,limits,n*LevelPeriod);sim.actual=sim.q;
+        }
+        const ArmPose expected{1666,1627,1657,2961,2990};
+        assert(!live.running()&&sim.q==expected);
+        sim.q=sim.actual={1666,1627,1657,3080,3078};
+        live.data["points"]["test"]={{"empty",expected}};
+        live.command({{"op","goto"},{"row",{{"point","test"},{"loaded",false},{"wait",0}}}},"key",limits,true,&sim);
+        live.step(sim,limits,LevelPeriod);assert(sim.q[3]<3080&&sim.q[4]<3078);
+    }
+    bus.actual[4]=3101;
+    reject({{"op","lock"}});assert(bus.prepared==0);
+    reject({{"op","empty"},{"name","bad"}});
+    {
+        Recovery raw;Serial sim;auto limits=axes;
+        limits[4]={{"min_ticks",0},{"max_ticks",4095},{"calibrated_limits",{1179,2990}}};
+        raw.teaching=true;raw.begin(limits);
+        auto command=[&](json req){raw.command(req,"key",limits,raw.teaching,&sim);};
+        sim.q=sim.actual={1652,1415,2203,2690,3072};
+        command({{"op","empty"},{"name","wrist"}});
+        command({{"op","jog"},{"axis",5},{"delta",12}});
+        command({{"op","loaded"},{"name","wrist"}});
+        const auto& pt=raw.data.at("points").at("wrist");
+        assert(pt["empty"][4]==3072&&pt["loaded"][4]==3084&&pt["measured"][4]==3072);
+        json row={{"point","wrist"},{"wait",0},{"loaded",false}};
+        command({{"op","goto"},{"row",row}});
+        for(int n=1;n<=5&&raw.running();++n)raw.step(sim,limits,n*LevelPeriod);
+        assert(!raw.running()&&sim.q[4]==3072);
+        row["loaded"]=true;
+        command({{"op","path"},{"name","raw"},{"rows",json::array({row})}});
+        raw.reset();command({{"op","mode"},{"mode","auto"},{"name","raw"}});
+        raw.begin(limits);
+        for(int n=1;n<=5&&raw.running();++n)raw.step(sim,limits,n*LevelPeriod);
+        assert(!raw.running()&&sim.q[4]==3084);
+        for(int val:{0,4095}){sim.q[4]=val;assert(Recovery::valid(sim.q,limits)[4]==val);}
+        for(int val:{-1,4096}){sim.q[4]=val;try{Recovery::valid(sim.q,limits);assert(false);}catch(const std::exception&){}}
+    }
+    bus.actual[3]=3079;bus.actual[4]=3077;
+    send({{"op","lock"}});assert(bus.prepared==5&&bus.actual==bus.q&&r.torque.size()==5);
+    send({{"op","empty"},{"name","outside"}});
+    send({{"op","jog"},{"axis",4},{"delta",1}});
+    assert(bus.q[3]==3080);
+    send({{"op","jog"},{"axis",4},{"delta",-1}});
+    send({{"op","jog"},{"axis",4},{"delta",-6}});
+    assert(bus.q[3]==3073&&bus.q[4]==3077);
+    bus.actual=bus.q;
+    send({{"op","recenter"}});
+    for(int i=1;i<220&&r.running();i++){
+        auto before=bus.q;
+        r.step(bus,axes,i*LevelPeriod);
+        assert(bus.q[3]<=before[3]&&bus.q[4]<=before[4]&&poseDistance(bus.q,before)<=6);
+        for(int k=0;k<3;k++)assert(bus.q[k]==1500);
+        bus.actual=bus.q;
+    }
+    assert(!r.running()&&bus.q[3]==2000&&bus.q[4]==2000);
+    send({{"op","cancel"}});r.reset();assert(!r.teaching&&!r.running());
+    r.teaching=true;r.begin(axes);
+    bus.actual[3]=bus.actual[4]=1500;send({{"op","lock"}});
+    send({{"op","empty"},{"name","other"}});
+    send({{"op","empty"},{"name","p"}});
+    send({{"op","jog"},{"axis",2},{"delta",6}});
+    send({{"op","loaded"},{"name","p"}});
+    assert(!r.data["points"]["other"].contains("loaded"));
+    auto p=r.data["points"]["p"];
+    assert(p["empty"][1]==1500&&p["loaded"][1]==1506&&p["measured"][1]==1500);
+    json a={{"point","p"},{"loaded",true},{"wait",100}};
+    auto b=a;b["loaded"]=false;
+    {
+        Recovery events;
+        events.data=r.data;events.teaching=true;events.begin(axes);
+        auto eventCmd=[&](json req){events.command(req,"key",axes,events.teaching,&bus);};
+        json release={{"event","release"},{"wait",60}},clamp={{"event","clamp"},{"wait",0}};
+        auto pose=b;pose["wait"]=0;
+        eventCmd({{"op","path"},{"name","mix"},{"rows",{pose,release,pose,clamp}}});
+        eventCmd({{"op","deletePoint"},{"name","other"}});
+        events.reset();events.data=json::parse(disk);
+        eventCmd({{"op","mode"},{"mode","auto"},{"name","mix"}});
+        events.begin(axes);
+        std::vector<bool> actions;
+        auto tick=[&](int n){events.step(bus,axes,n*LevelPeriod,[&](bool close){actions.push_back(close);});};
+        tick(1);assert(actions.empty()&&bus.q[1]==1500);
+        tick(2);tick(3);tick(4);assert(actions.size()==1&&!actions.front());
+        tick(5);tick(6);assert(actions.size()==2&&actions.back()&&!events.running());
+        events.begin(axes);tick(7);tick(8);eventCmd({{"op","cancel"}});
+        assert(!events.running()&&actions.size()==3&&!actions.back());
+        bus.q[1]=1506;
+    }
+    {
+        Recovery editor;Serial sim;
+        editor.data=r.data;editor.teaching=true;editor.begin(axes);
+        auto exec=[&](json req){editor.command(req,"key",axes,true,&sim);};
+        auto custom=b;custom["ticks"]={1506,1500,1500,1500,1500};custom["wait"]=0;
+        json delay={{"event","wait"},{"wait",100}};
+        exec({{"op","path"},{"name","edited"},{"rows",{delay,custom,delay}}});
+        assert(editor.data["points"]["p"]["empty"][0]==1500);
+        exec({{"op","run"},{"name","edited"}});
+        for(int n=1;n<=5;n++)editor.step(sim,axes,n*LevelPeriod);
+        assert(sim.q[0]==1500&&editor.running());
+        editor.step(sim,axes,6*LevelPeriod);assert(sim.q[0]==1506);
+        editor.step(sim,axes,7*LevelPeriod);assert(editor.running());
+        editor.step(sim,axes,12*LevelPeriod);assert(!editor.running());
+        exec({{"op","run"},{"name","edited"}});editor.step(sim,axes,13*LevelPeriod);
+        exec({{"op","cancel"}});assert(!editor.running());
+        custom["ticks"][0]=9999;
+        try{exec({{"op","path"},{"name","bad"},{"rows",{custom}}});assert(false);}catch(const std::exception&){}
+    }
+    reject({{"op","path"},{"name","invalid"},{"rows",json::array({json{{"event","bad"},{"wait",0}}})}});
+    send({{"op","path"},{"name","run"},{"rows",{a,b}}});
+    reject({{"op","deletePoint"},{"name","p"}});
+    r.reset();r.data=json::parse(disk);
+    send({{"op","mode"},{"mode","auto"},{"name","run"}});
+    r.begin(axes);
+    bus.actual.fill(1100);int reads=bus.reads;
+    for(int i=1;i<=25;i++){
+        r.step(bus,axes,i*LevelPeriod);
+        if(i==5)assert(bus.q[1]==1506);
+        if(i==6)assert(bus.q[1]==1500);
+        if(!r.running())break;
+    }
+    assert(!r.running()&&bus.q[1]==1500&&bus.reads==reads);
+    {
+        Recovery semi;semi.data=r.data;semi.data["mode"]="semi";semi.data["auto"]="";
+        assert(semi.semiPath()=="run");
+        auto go=[&](std::string name){semi.command({{"op","recover"},{"name",name}},"key",axes,true,&bus);};
+        auto denied=[&](std::string name){try{go(name);assert(false);}catch(const std::exception&){}};
+        denied("run");semi.begin(axes);assert(!semi.running());
+        denied("stale");go("run");assert(semi.running());denied("run");
+        for(int n=1;n<25&&semi.running();n++)semi.step(bus,axes,n*LevelPeriod);
+        assert(!semi.running()&&bus.q[1]==1500);
+        semi.reset();semi.data["paths"]["other"]=semi.data["paths"]["run"];
+        assert(semi.semiPath().empty());
+        semi.command({{"op","mode"},{"mode","semi"},{"name","other"}},"key",axes,false,nullptr);
+        semi.data=json::parse(disk);assert(semi.semiPath()=="other");
+        semi.teaching=true;semi.begin(axes);denied("other");
+        semi.reset();semi.begin(axes);go("other");assert(semi.running());
+    }
+    r.reset();send({{"op","mode"},{"mode","semi"}});r.begin(axes);
+    assert(!r.running());
+    send({{"op","goto"},{"row",a}});
+    assert(r.running());send({{"op","cancel"}});assert(!r.running());
+    auto immediate=a;immediate["wait"]=0;
+    send({{"op","goto"},{"row",immediate}});
+    bus.busy=true;r.step(bus,axes,LevelPeriod);assert(r.running()&&bus.q[1]==1500);
+    bus.busy=false;r.step(bus,axes,2*LevelPeriod);
+    assert(!r.running()&&bus.q[1]==1506&&bus.reads==reads);
+    r.reset();send({{"op","mode"},{"mode","manual"}});r.begin(axes);
+    auto q=bus.q;q[0]=1800;reject({{"op","forward"},{"ticks",q}});
+    q[0]=1510;send({{"op","forward"},{"ticks",q}});
+    r.step(bus,axes,LevelPeriod);assert(bus.q[0]==1506);
+    r.step(bus,axes,300*Millisecond);assert(!r.running());
+    send({{"op","cancel"}});reject({{"op","forward"},{"ticks",q}});
+    std::cout<<"recovery tests OK\n";
+}

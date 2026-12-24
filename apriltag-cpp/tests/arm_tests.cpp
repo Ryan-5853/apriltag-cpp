@@ -135,6 +135,17 @@ int main(int argc,char** argv) {
         const auto extension=armLevelStep(board_level,*wrist_command,{1080,1200,2900,2007,2037},{1019,2961},20);
         require(extension&&(*extension)[1]!=resting[1]&&board_level.errorTicks(*extension)==0,
                 "The previous command must advance tracking despite the measured resting wrist offset");
+        auto lifted=board_level;
+        lifted.wrist_zero-=30;
+        auto pose=home;
+        for(int i=0;i<20;i++){
+            const auto step=armLevelStep(lifted,pose,{1080,1200,2900,2007,2037},{1019,2961},20);
+            require(step && std::abs((*step)[3]-pose[3])<=20,"Grasp wrist step exceeded");
+            pose=*step;
+        }
+        require(pose==ArmPose{1080,1200,2900,1968,2037},"Grasp lift did not converge");
+        for(int i=0;i<20;i++) pose=armLevelStep(board_level,pose,home,{1019,2961},20).value();
+        require(pose==home,"Grasp lift leaked into return");
         if (argc==2) {
             const auto data=json::parse(readFile(argv[1]));
             ArmLookup table(data);

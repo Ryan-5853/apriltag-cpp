@@ -1,4 +1,6 @@
+#include <map>
 #include "arm_control.hpp"
+#include "landing.hpp"
 #include <asm/ioctls.h>
 #include <asm/termbits.h>
 #include <cerrno>
@@ -13,6 +15,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <cstdio>
 
 namespace apt {
 namespace {
@@ -93,6 +96,7 @@ json asJson(const std::optional<ArmPoint>& p) {return p?asJson(*p):json(nullptr)
 
 class Serial {
     int fd_=-1;
+    int failedWrites=0;
 
     void send(const std::vector<uint8_t>& data) {
         ssize_t size;
@@ -145,7 +149,9 @@ class Serial {
 
     std::vector<uint8_t> readRegister(int id,int address,int size,
                                        const std::function<bool()>& active=[]{return true;}) {
-        if (auto data=exchange(packet(id,Read,{uint8_t(address),uint8_t(size)}),size,active)) return std::move(*data);
+        // Retry only idempotent reads, never replay a jaw or torque write.
+        for(int attempt=0;attempt<2;++attempt)
+            if (auto data=exchange(packet(id,Read,{uint8_t(address),uint8_t(size)}),size,active)) return std::move(*data);
         throw std::runtime_error("舵机 ID "+std::to_string(id)+" 读取超时，检查串口、波特率和总线");
     }
 
@@ -182,6 +188,97 @@ public:
     }
     ~Serial() {close(fd_);}
 
+    json writeProtection(const json& req) {
+        const auto& axis=req.at("axis");
+        if(!axis.is_number_integer() || axis<1 || axis>6) throw std::runtime_error("轴号无效");
+        const int id=axis.get<int>();
+        const auto& changes=req.at("changes");
+        if(!changes.is_object() || changes.empty()) throw std::runtime_error("没有修改项");
+        auto row=protectionSnapshot(id).at("axes").at(0);
+        if(row.contains("error")) throw std::runtime_error(row.at("error").get<std::string>());
+        if(row.at("torque")!=0 || row.at("live").at("status")!=0)
+            throw std::runtime_error("请先支撑机械臂，关闭目标轴扭矩并排除报警");
+        json limits=row.at("limits");
+        if(req.at("expected")!=limits) throw std::runtime_error("保护参数已变化，请重新读取");
+        struct Field { uint8_t addr; double unit; int min,max; };
+        static const std::map<std::string,Field> fields={
+            {"temp",{13,1,1,100}},{"high",{14,0.1,1,255}},{"low",{15,0.1,1,255}},
+            {"unload",{19,1,1,47}},{"current",{28,6.5,1,1000}},{"hold",{34,1,0,100}},
+            {"overloadMs",{35,10,1,255}},{"load",{36,1,1,100}},{"currentMs",{38,10,1,255}}
+        };
+        std::vector<std::vector<uint8_t>> writes;
+        for(auto it=changes.begin();it!=changes.end();++it){
+            auto f=fields.find(it.key());
+            if(f==fields.end() || !it.value().is_number()) throw std::runtime_error("参数名或类型无效");
+            auto spec=f->second;
+            double raw=it.value().get<double>()/spec.unit;
+            if(!std::isfinite(raw)||std::round(raw)<spec.min||std::round(raw)>spec.max||
+               std::abs(raw-std::round(raw))>1e-8)
+                throw std::runtime_error(it.key()+" 超出范围或步长错误");
+            int value=int(std::round(raw));
+            if(spec.addr==19 && (value&~47)) throw std::runtime_error("卸载条件含未知位");
+            if(limits.at(it.key())==it.value()) continue;
+            limits[it.key()]=it.value();
+            writes.push_back({spec.addr,uint8_t(value)});
+            if(spec.addr==28) writes.back().push_back(uint8_t(value>>8));
+        }
+        if(writes.empty()) throw std::runtime_error("参数未改变");
+        const auto& live=row.at("live");
+        if(limits["low"]>=live.at("voltage") || limits["high"]<=live.at("voltage") ||
+           limits["temp"]<=live.at("temp") || limits["current"]<=live.at("current") ||
+           limits["load"]<=live.at("load"))
+            throw std::runtime_error("当前电压、温度、电流或负载已达到拟设阈值");
+        constexpr uint8_t Lock=55;
+        auto setLock=[&](uint8_t state){
+            writeServo(packet(id,Write,{Lock,state}));
+            if(readRegister(id,Lock,1)[0]!=state) throw std::runtime_error("写锁校验失败");
+        };
+        auto locked=readRegister(id,Lock,1)[0];
+        if(locked>1) throw std::runtime_error("写锁状态异常");
+        try {
+            if(locked) setLock(0);
+            for(const auto& data:writes){
+                writeServo(packet(id,Write,data));
+                usleep(20000);
+                if(readRegister(id,data.front(),data.size()-1)!=std::vector<uint8_t>(data.begin()+1,data.end()))
+                    throw std::runtime_error("寄存器 "+std::to_string(data.front())+" 回读不符");
+            }
+        } catch(const std::exception& e) {
+            try { setLock(1); } catch(...) { throw std::runtime_error("无法确认重新上锁，可能部分写入，请停机检查"); }
+            throw std::runtime_error(std::string(e.what())+"，可能部分写入，请重新读取");
+        }
+        try { setLock(1); } catch(...) { throw std::runtime_error("写入后无法确认上锁，请停机检查"); }
+        auto result=protectionSnapshot(id);
+        const auto& after=result.at("axes").at(0);
+        if(after.contains("error")||after.at("limits")!=limits)
+            throw std::runtime_error("写入后完整校验失败，请重新读取");
+        result["verified"]=true;
+        return result;
+    }
+
+    json protectionSnapshot(int single=0) {
+        json rows=json::array();
+        for(int id=single?single:1;id<=(single?single:6);++id) {
+            json row={{"axis",id}};
+            try {
+                const auto model=word(readRegister(id,3,2),0);
+                row["model"]=model;
+                if(model!=777) throw std::runtime_error("型号与工作流不匹配");
+                const auto limits=readRegister(id,13,7);
+                const auto cfg=readRegister(id,28,11);
+                row["limits"]={{"temp",limits[0]},{"high",limits[1]/10.0},{"low",limits[2]/10.0},
+                    {"unload",limits[6]},{"current",word(cfg,0)*6.5},{"hold",cfg[6]},
+                    {"overloadMs",cfg[7]*10},{"load",cfg[8]},{"currentMs",cfg[10]*10}};
+                row["torque"]=readRegister(id,Torque,1)[0];
+                const auto live=readRegister(id,60,11);
+                row["live"]={{"load",(word(live,0)&1023)/10.0},{"voltage",live[2]/10.0},
+                    {"temp",live[3]},{"status",live[5]},{"current",(word(live,9)&32767)*6.5}};
+            } catch(const std::exception& e) {row["error"]=e.what();}
+            rows.push_back(std::move(row));
+        }
+        return {{"axes",rows}};
+    }
+
     void prepareAxis(int id,const json& servo) {
         const auto torque=readRegister(id,Torque,1)[0];
         if (torque==1) return;
@@ -200,16 +297,41 @@ public:
 
     void openImmediately(int ticks) {send(armGripperGoal(ticks,false));}
 
-    void moveGripper(int ticks,bool close,bool already_sent=false) {
+    void moveGripper(int ticks,bool close,bool already_sent=false,bool independent=false) {
         // Send the open target before any read. A stalled jaw may reject
         // reads or report a fault while still accepting a new goal.
         if (!already_sent) writeServo(armGripperGoal(ticks,close));
-        if (!close) {
+        if (!close||independent) {
             const auto state=readRegister(GripperId,Torque,8);
             if (state[0]==0 && word(state,2)==ticks && state[1]==MaxAcceleration && word(state,6)==MaxSpeed)
                 writeServo(packet(GripperId,Write,{Torque,1}));
         }
         verifyGoal(GripperId,ticks,MaxSpeed,MaxAcceleration);
+    }
+
+    json jawState() {
+        const auto state=readRegister(GripperId,Torque,4);
+        return {{"torque",int(state[0])},{"goal",word(state,2)},
+                {"actual",word(readRegister(GripperId,PresentPosition,2),0)}};
+    }
+
+    void relax(int id) {
+        writeServo(packet(id,Write,{Torque,0}));
+        if(readRegister(id,Torque,1)[0]) throw std::runtime_error("卸力未确认，请托稳机械臂");
+    }
+    json torqueStates() {
+        json values=json::array();
+        for(int id=1;id<=5;++id) values.push_back(int(readRegister(id,Torque,1)[0]));
+        return values;
+    }
+    HomeTicks goals() {
+        HomeTicks q{};
+        for(int i=0;i<5;++i) {
+            auto data=readRegister(i+1,Torque,4);
+            if(data[0]!=1) throw std::runtime_error("J"+std::to_string(i+1)+" 未上力，请先锁定五轴");
+            q[i]=word(data,2);
+        }
+        return q;
     }
 
     HomeTicks homePositions() {
@@ -227,8 +349,8 @@ public:
         }
     }
 
-    void verify(const json& servos,const std::function<bool()>& active) {
-        for (int id=1;id<=6;++id) {
+    void verify(const json& servos,const std::function<bool()>& active,int first=1) {
+        for (int id=first;id<=6;++id) {
             const auto& servo=servos.at(id-1);
             const auto model=readRegister(id,3,2,active);
             const auto limits=readRegister(id,9,4,active);
@@ -242,20 +364,54 @@ public:
 
     bool trySend(const std::vector<uint8_t>& data) {
         int waiting=0;
-        if (ioctl(fd_,TIOCOUTQ,&waiting)<0) throw std::runtime_error("无法读取舵机串口发送队列");
-        if (waiting) return false;
-        send(data);
+        try {
+            if (ioctl(fd_,TIOCOUTQ,&waiting)<0) throw std::runtime_error("无法读取舵机串口发送队列");
+            if (waiting) return false;
+            send(data);
+        } catch(const std::runtime_error&) {
+            if(++failedWrites>=3) throw;
+            return false;
+        }
+        failedWrites=0;
         return true;
     }
+    void checkAxis(int id,const ArmPose* anchor=nullptr) {
+        if(readRegister(id,Torque,1)[0]!=1)
+            throw std::runtime_error("J"+std::to_string(id)+" 扭矩未启用");
+        if(anchor && std::abs(word(readRegister(id,PresentPosition,2),0)-(*anchor)[id-1])>HomeTolerance)
+            throw std::runtime_error("J"+std::to_string(id)+" 偏离暂停位置");
+    }
 };
+
+#include "recovery.hpp"
 
 struct Observation {
     uint64_t frame=0,stamp=0,published=0;
     int id=-1,matches=0;
     bool posed=false,approximate=true;
     double margin=0,error=0;
-    ArmPoint tag;
+    ArmPoint tag,forward,right;
 };
+
+// Clockwise positive about down. Apply mounting correction in the aircraft
+// plane before horizontal projection so pitch/roll do not bias the offset.
+bool yawGate(const Observation& obs,const ArmLookup& model,const json& cfg,json* out=nullptr) {
+    if (!obs.frame||obs.matches!=1||obs.id!=cfg.at("target_tag_id").get<int>()||
+        !obs.posed||obs.approximate||!std::isfinite(cv::norm(obs.tag))) return false;
+    const auto ray=model.radial(obs.tag);
+    const double a=cfg.at("yaw_offset_deg").get<double>()*CV_PI/180.;
+    const auto nose=model.aligned(obs.forward*std::cos(a)+obs.right*std::sin(a));
+    if (!(std::hypot(ray[0],ray[1])>1e-6&&std::hypot(nose[0],nose[1])>1e-6)) return false;
+    const auto heading=[](ArmPoint v){return std::atan2(-v[1],v[0])*180./CV_PI;};
+    const double arm=heading(ray),plane=heading(nose),error=std::remainder(plane-arm,360.);
+    if (!std::isfinite(error)) return false;
+    if (out) {
+        (*out)["arm_yaw_deg"]=arm;
+        (*out)["aircraft_yaw_deg"]=plane;
+        (*out)["yaw_error_deg"]=error;
+    }
+    return std::abs(error)<=cfg.at("yaw_tolerance_deg").get<double>();
+}
 
 struct HomeMotion {
     HomeTicks target,actual;
@@ -327,10 +483,10 @@ json armDefaults() {
     return {{"serial_device","/dev/ttyS7"},{"serial_baud",1000000},{"target_tag_id",0},
             {"speed",300},{"acceleration",50},{"max_age_ms",100},{"min_margin",0},
             {"track_back_mm",40.},{"track_left_mm",0.},{"track_up_mm",0.},
-            {"auto_grasp",0},{"horizontal_mm_s",60},{"vertical_mm_s",40},{"stable_ms",200},
-            {"min_height_mm",ArmLookup::DefaultMinHeight},{"post_custom",0},{"post_wait_ms",1000},{"post_speed",1000},
+            {"yaw_offset_deg",0.},{"yaw_tolerance_deg",5.},{"auto_grasp",0},{"xy_tolerance_mm",30},{"horizontal_mm_s",60},{"vertical_mm_s",40},{"stable_ms",200},
+            {"min_height_mm",ArmLookup::DefaultMinHeight},{"max_height_mm",ArmLookup::DefaultMaxHeight},{"post_custom",0},{"post_wait_ms",1000},{"post_speed",1000},
             {"post_u_mm",0.},{"post_v_mm",0.},{"post_h_mm",300.},
-            {"grasp_speed",2400},{"extension_mm",125.84288393071735},{"extension_deg",0.},{"extension_z_mm",0.}};
+            {"grasp_speed",2400},{"grasp_wrist_lift_ticks",0},{"extension_mm",125.84288393071735},{"extension_deg",0.},{"extension_z_mm",0.}};
 }
 
 void validateArm(const json& arm) {
@@ -346,7 +502,14 @@ void validateArm(const json& arm) {
     intParam(arm,"acceleration",1,MaxAcceleration);
     intParam(arm,"max_age_ms",10,250);
     intParam(arm,"min_margin",0,255);
+    for (auto key:{"yaw_offset_deg","yaw_tolerance_deg"}) {
+        const auto& v=arm.at(key);
+        if (!v.is_number()||!std::isfinite(v.get<double>())||std::abs(v.get<double>())>180.||
+            (std::string(key)=="yaw_tolerance_deg"&&v.get<double>()<0))
+            throw std::runtime_error("安装补偿范围 ±180°，抓取门限范围 0–180°");
+    }
     intParam(arm,"auto_grasp",0,1);
+    intParam(arm,"xy_tolerance_mm",0,10000);
     intParam(arm,"horizontal_mm_s",0,10000);
     intParam(arm,"vertical_mm_s",0,10000);
     intParam(arm,"stable_ms",0,5000);
@@ -359,9 +522,12 @@ void validateArm(const json& arm) {
             throw std::runtime_error("抓取后坐标无效");
     }
     const int min_height=intParam(arm,"min_height_mm",0,3000);
+    const int max_height=intParam(arm,"max_height_mm",0,3000);
+    if (max_height<min_height) throw std::runtime_error("跟踪高度上限不能低于下限");
     if (arm.at("post_custom").get<int>() && arm.at("post_h_mm").get<double>()<min_height)
         throw std::runtime_error("自定义回程 H 低于跟踪高度下限，请先调高回程 H 或改为回原点");
     intParam(arm,"grasp_speed",100,MaxSpeed);
+    intParam(arm,"grasp_wrist_lift_ticks",-150,150);
     for (auto key:{"track_back_mm","track_left_mm","track_up_mm"}) {
         const auto& v=arm.at(key);
         if (!v.is_number()||!std::isfinite(v.get<double>())||std::abs(v.get<double>())>500||
@@ -406,12 +572,15 @@ struct ArmControl::Impl {
     const std::filesystem::path table_path;
     const std::string mavlink;
     const bool calibrated;
+    const json landing;
+    uint64_t xy_break=0;
     mutable std::mutex mutex;
     std::condition_variable changed;
     std::thread thread;
     std::atomic<uint64_t> lease{0};
     std::atomic<int> target_id{0};
     bool quit=false,enabled=false,verified=false;
+    bool paused=false;
     bool gripper_commanded=false;
     ArmLookupResult frozen;
     uint64_t return_due=0;
@@ -421,6 +590,8 @@ struct ArmControl::Impl {
     std::optional<HomeMotion> homing;
     std::unique_ptr<Serial> bus;
     uint64_t generation=0,revision=0,not_before=0,tx=0,busy=0;
+    Recovery recovery;
+    json jaw=nullptr;
     Observation latest;
     json config;
     json result=json::object();
@@ -431,12 +602,24 @@ struct ArmControl::Impl {
     std::optional<double> level_command_pitch_deg;
     bool level_parking=false,level_home_target_sent=false;
 
+    bool xyGate(const Observation& obs,const json& settings,json* out=nullptr) const {
+        if (!obs.frame||obs.matches!=1||!obs.posed||obs.approximate||
+            obs.id!=settings.at("target_tag_id").get<int>()||!std::isfinite(cv::norm(obs.tag))) return false;
+        const auto p=cameraToPad(landing,{obs.tag[0],obs.tag[1],obs.tag[2]});
+        const auto target=landing.at("target_pad_mm").get<V3>();
+        const double dx=p[0]-target[0],dy=p[1]-target[1];
+        if (out) (*out)["xy_error_mm"]={dx,dy};
+        const int limit=settings.at("xy_tolerance_mm");
+        return std::abs(dx)<=limit&&std::abs(dy)<=limit;
+    }
+
     Impl(const Config& cfg,const std::string& config_path)
         : table_path(std::filesystem::path(config_path).parent_path()/"arm-runtime.json"),
-          mavlink(cfg.j.at("landing").at("serial_device")),calibrated(cfg.calibrated),config(cfg.j.at("arm")) {
+          mavlink(cfg.j.at("landing").at("serial_device")),calibrated(cfg.calibrated),landing(cfg.j.at("landing")),config(cfg.j.at("arm")) {
         target_id=config.at("target_tag_id").get<int>();
         if (std::filesystem::exists(table_path)) try {model=load(table_path);}
         catch (const std::exception& e) {import_error=e.what();}
+        recovery.load(table_path.parent_path()/"arm-recovery.json");
         thread=std::thread([this,cpu=cfg.control_cpu,bind=cfg.bind]{
             try {setupThread("apt-arm",cpu,bind,0);run();}
             catch (const std::exception& e) {
@@ -458,7 +641,21 @@ struct ArmControl::Impl {
         return std::make_shared<ArmLookup>(json::parse(readFile(path.string())));
     }
 
+    void sendJaw(Serial& port,bool close) {
+        const auto q=close?model->gripperClose():model->gripperOpen();
+        if(!q) throw std::runtime_error("工作流缺少夹爪位置");
+        const auto& axis=model->servos().at(GripperId-1);
+        if(*q<axis.at("min_ticks")||*q>axis.at("max_ticks"))
+            throw std::runtime_error("夹爪目标超出 J6 硬限位");
+        jaw=nullptr;
+        port.moveGripper(*q,close,false,true);
+        if(!recovery.teaching&&recovery.active) closed=close;
+        jaw=port.jawState();
+    }
+
     void reset() {
+        paused=false;
+        recovery.reset();jaw=nullptr;
         ++generation;++lease;
         revision++;
         latest={};
@@ -481,11 +678,13 @@ struct ArmControl::Impl {
         uint64_t level_due=0,valid_until=0;
         bool sent=false,level_sent=false,height_return=false;
         std::optional<ArmPose> level_command;
+        uint64_t pausedAt=0,probeDue=0;
+        int probeAxis=1,clean=0;
         std::string level_message;
         std::optional<ArmPoint> seed;
         std::optional<int> yaw;
         std::deque<std::pair<uint64_t,ArmPoint>> history;
-        uint64_t stable_since=0;
+        uint64_t stable_since=0,last_xy_break=0;
         std::optional<ArmPoint> last_request;
         ArmLookupResult boundary;
         std::unique_lock<std::mutex> lock(mutex);
@@ -500,6 +699,7 @@ struct ArmControl::Impl {
             if (state!=generation) {
                 state=generation;bus.reset();seed.reset();yaw.reset();sent=false;home_due=0;
                 level_due=valid_until=0;level_sent=height_return=false;
+                pausedAt=probeDue=0;probeAxis=1;clean=0;
                 history.clear();stable_since=0;last_request.reset();boundary={};
                 level_command.reset();level_message.clear();
             }
@@ -537,7 +737,7 @@ struct ArmControl::Impl {
                 }
                 ArmLookupResult solution,exact;
                 bool visible=false,can_grasp=false,limited=false,slow=false,blocked=false;
-                const int min_height=settings.at("min_height_mm");
+                const int min_height=settings.at("min_height_mm"),max_height=settings.at("max_height_mm");
                 // Once triggered, finish sending the level home trajectory even
                 // if the next frame is missing or crosses back above the limit.
                 if (height_return&&!retreat) blocked=true;
@@ -560,10 +760,10 @@ struct ArmControl::Impl {
                                        settings.at("track_up_mm").get<double>());
                     const auto target=lookup->trackingPoint(exact.target_camera.value_or(current.tag),gap);
                     if (exact.target_camera) solution=lookup->query(target,yaw,exact.offset?exact.offset:seed,ArmPoint(0,0,0));
-                    const auto high=[min_height](const ArmLookupResult& r){
-                        return r.uvh && (*r.uvh)[2]>=min_height;
+                    const auto heightAllowed=[min_height,max_height](const ArmLookupResult& r){
+                        return r.uvh && ArmLookup::trackingHeightAllowed((*r.uvh)[2],min_height,max_height);
                     };
-                    blocked=!high(exact)||!high(solution);
+                    blocked=!heightAllowed(exact)||!heightAllowed(solution);
                     if (blocked) {
                         visible=can_grasp=false;
                         solution.ticks.reset();
@@ -572,7 +772,7 @@ struct ArmControl::Impl {
                         limited=true;
                         if (!last_request||cv::norm(*last_request-target)>2.) {
                             const auto prior=boundary.target_camera;
-                            boundary=lookup->nearest(target,yaw,boundary,min_height);
+                            boundary=lookup->nearest(target,yaw,boundary,min_height,max_height);
                             last_request=target;
                             if (prior&&boundary.target_camera&&cv::norm(*prior-*boundary.target_camera)>1.)
                                 last_request.reset();
@@ -604,6 +804,60 @@ struct ArmControl::Impl {
                 const auto now=nowNs();
                 visible=visible&&current.published>=resume&&now-current.stamp<max_age;
                 if (emergency!=retreat) continue;
+                // One read per cycle. On a fault suspend motion and timers. Never
+                // enable torque here or resume a displaced arm from stale goals.
+                if(drive&&verified&&level_sent&&level_command&&!recovery.teaching) {
+                    if(paused && now<probeDue) {level_due=probeDue;continue;}
+                    if(paused && now-pausedAt>2000*Millisecond)
+                        throw std::runtime_error("保护未安全恢复，请检查后重启追踪："+serial_error);
+                    if(now>=probeDue) {
+                        try {
+                            if(paused) {
+                                for(int i=1;i<=5;++i) bus->checkAxis(i,&*level_command);
+                                if(++clean>=3) {
+                                    auto delay=nowNs()-pausedAt;
+                                    if(return_due) return_due+=delay;
+                                    if(recovery.hold) recovery.hold+=delay;
+                                    paused=false;serial_error.clear();
+                                    std::fprintf(stderr,"arm: verified recovery after %llu ms\n",(unsigned long long)(delay/Millisecond));
+                                }
+                            } else {
+                                bus->checkAxis(probeAxis);
+                                probeAxis=probeAxis%5+1;
+                            }
+                        } catch(const std::runtime_error& e) {
+                            if(!paused) {
+                                pausedAt=now;paused=true;manual=false;stable_since=0;history.clear();
+                                std::fprintf(stderr,"arm: paused: %s\n",e.what());
+                            }
+                            clean=0;serial_error=std::string("暂停运动，核对五轴：")+e.what();
+                        }
+                        probeDue=now+(paused?40:10)*Millisecond;
+                        if(paused) {level_due=probeDue;continue;}
+                    }
+                }
+                if (drive&&verified&&!retreat&&(recovery.active||recovery.teaching||
+                    (closed&&return_due&&now>=return_due&&recovery.custom()))) {
+                    if (!recovery.active) recovery.begin(lookup->servos());
+                    level_parking=level_home_target_sent=false;
+                    level_due=home_due=0;
+                    const bool repeat=!recovery.teaching&&!recovery.forwardBlocked&&
+                        recovery.data.at("mode")!="manual"&&level_sent&&level_command;
+                    if ((recovery.running()||repeat)&&now>=recovery.due) {
+                        try {
+                            if(repeat) recovery.sentPose=level_command;
+                            if(recovery.running()) {
+                                recovery.step(*bus,lookup->servos(),now,[&](bool close){sendJaw(*bus,close);});
+                                if(!recovery.teaching&&recovery.goal.is_array()) level_command=recovery.goal.get<ArmPose>();
+                            } else bus->trySend(levelGoals(*level_command,*level_command,ManualSpeed,ManualAcceleration,true));
+                            if(repeat) recovery.due=now+LevelPeriod;
+                        }
+                        catch(const std::exception& e){recovery.forwardBlocked=true;recovery.cancel(e.what());}
+                    }
+                    if(recovery.running()||(repeat&&!recovery.forwardBlocked)) level_due=recovery.due;
+                    result={{"message",recovery.message},{"post_state","recovery"}};
+                    continue;
+                }
                 if (!visible) {history.clear();last_request.reset();boundary={};}
                 if (retreat) {
                     settings["speed"]=MaxSpeed;
@@ -615,7 +869,12 @@ struct ArmControl::Impl {
                     height_return=true;
                 }
                 next["height_blocked"]=blocked;
-                if (!visible||!can_grasp||!slow) stable_since=0;
+                const bool aligned_yaw=visible&&yawGate(current,*lookup,settings);
+                // Invalidate the timer even if the worker skipped an out-of-window frame.
+                const bool xy_ok=visible&&xyGate(current,settings)&&xyGate(latest,settings);
+                if (last_xy_break!=xy_break) stable_since=0;
+                last_xy_break=xy_break;
+                if (!aligned_yaw||!can_grasp||!slow||!xy_ok) stable_since=0;
                 else if (!stable_since) stable_since=current.stamp;
                 const auto stable=stable_since?(current.stamp-stable_since)/Millisecond:0;
                 next["stable_ms"]=stable;
@@ -624,7 +883,8 @@ struct ArmControl::Impl {
                 const bool automatic=settings.at("auto_grasp").get<int>()&&!auto_blocked&&stable_since&&
                     stable>=uint64_t(settings.at("stable_ms").get<int>());
                 if (drive&&verified&&level&&visible&&can_grasp&&!frozen.ticks&&!closed&&gripper_error.empty()
-                    &&lookup->gripperClose()&&(manual||automatic)) {
+                    &&lookup->gripperClose()&&aligned_yaw&&(manual||automatic)
+                    &&(latest.frame==current.frame||yawGate(latest,*lookup,settings))) {
                     grabbing=auto_blocked=true;
                     frozen=exact;
                 }
@@ -652,9 +912,21 @@ struct ArmControl::Impl {
                     if (!level) home_due=valid_until;
                 }
                 if (drive&&verified&&level) {
-                    const auto limits=lookup->servos().at(3).at("calibrated_limits").get<std::array<int,2>>();
+                    const auto& wristAxis=lookup->servos().at(3);
+                    const auto limits=returning
+                        ?std::array<int,2>{wristAxis.at("min_ticks").get<int>(),wristAxis.at("max_ticks").get<int>()}
+                        :wristAxis.at("calibrated_limits").get<std::array<int,2>>();
+                    auto motion=*level;
+                    if (locked&&!returning&&track) {
+                        // ID4 decreases for upward pitch. Keep both ends inside calibrated travel.
+                        const int end=(*solution.ticks)[3];
+                        const int start=level_command?level->wrist((*level_command)[1],(*level_command)[2]):end;
+                        const int lift=settings.at("grasp_wrist_lift_ticks");
+                        const int room=lift>=0?std::min(start,end)-limits[0]:limits[1]-std::max(start,end);
+                        motion.wrist_zero-=std::clamp(lift,-std::max(0,room),std::max(0,room));
+                    }
                     if (track) {
-                        const int wrist=level->wrist((*solution.ticks)[1],(*solution.ticks)[2]);
+                        const int wrist=motion.wrist((*solution.ticks)[1],(*solution.ticks)[2]);
                         if (wrist<limits[0]||wrist>limits[1]) {
                             track=false;
                             next["in_range"]=false;
@@ -685,11 +957,11 @@ struct ArmControl::Impl {
                         const bool fresh_target=track&&(locked||nowNs()-current.stamp<max_age);
                         if (level_command&&(fresh_target||send_home)) {
                             const auto ticks=fresh_target?*solution.ticks:(returning?return_pose:*home);
-                            const ArmPose target{ticks[0],ticks[1],ticks[2],level->wrist(ticks[1],ticks[2]),lookup->fixed()[0]};
-                            const auto waypoint=armLevelStep(*level,*level_command,target,limits,step);
+                            const ArmPose target{ticks[0],ticks[1],ticks[2],motion.wrist(ticks[1],ticks[2]),lookup->fixed()[0]};
+                            const auto waypoint=armLevelStep(motion,*level_command,target,limits,step);
                             if (!waypoint) level_message="无法在腕部行程内保持末端水平";
-                            else if (!level_sent||*waypoint!=*level_command) {
-                                const auto frame=levelGoals(*level_command,*waypoint,speed,acceleration,!level_sent);
+                            else if (!retreat||!level_sent||*waypoint!=*level_command) {
+                                const auto frame=levelGoals(*level_command,*waypoint,speed,acceleration,true);
                                 if (bus->trySend(frame)) {
                                     const auto written=nowNs();
                                     level_command=waypoint;level_sent=true;
@@ -711,6 +983,9 @@ struct ArmControl::Impl {
                             issued=fresh_target&&waypoint&&level_sent&&*level_command==*waypoint;
                             at_target=issued&&*level_command==target;
                             if (park) level_home_target_sent=level_sent&&*level_command==target;
+                        } else if(level_sent&&level_command&&!retreat&&!park) {
+                            if(bus->trySend(levelGoals(*level_command,*level_command,speed,acceleration,true))) ++tx;
+                            else ++busy;
                         }
                     }
                     if (!level_message.empty()) next["message"]=level_message;
@@ -807,7 +1082,7 @@ struct ArmControl::Impl {
                 }
                 if (blocked) {
                     if (level_home_target_sent) height_return=false;
-                    next["message"]="高度保护（下限 "+std::to_string(min_height)+" mm）"+
+                    next["message"]="高度保护（允许 "+std::to_string(min_height)+"–"+std::to_string(max_height)+" mm）"+
                         (!drive?" · 已禁止跟踪":level_home_target_sent?" · 已发送原点指令":" · 正在水平回原点");
                 }
                 if (retreat) next["message"]=level_home_target_sent?"急停锁定 · 已发送原点指令":"急停锁定 · 正在水平回程";
@@ -815,7 +1090,8 @@ struct ArmControl::Impl {
             } catch (const std::exception& e) {
                 if (!lock.owns_lock()) lock.lock();
                 if (state==generation) {
-                    enabled=verified=false;serial_error=e.what();
+                    enabled=verified=paused=false;recovery.reset();bus.reset();serial_error=e.what();
+                    std::fprintf(stderr,"arm stopped: %s\n",e.what());
                     ++generation;++lease;
                 }
             }
@@ -826,10 +1102,9 @@ struct ArmControl::Impl {
 ArmControl::ArmControl(const Config& config,const std::string& path):impl_(std::make_unique<Impl>(config,path)) {}
 ArmControl::~ArmControl()=default;
 
-void ArmControl::submit(const Result& r,uint64_t published) {
-    auto& d=*impl_;
+static Observation observeTarget(const Result& r,uint64_t published,int id) {
     Observation sample;
-    sample.id=d.target_id.load(std::memory_order_relaxed);
+    sample.id=id;
     sample.frame=r.meta.id;
     sample.stamp=r.meta.monotonic&&r.meta.driver_ns&&r.meta.driver_ns<=published?r.meta.driver_ns:r.meta.decoded_ns;
     sample.published=published;
@@ -838,11 +1113,90 @@ void ArmControl::submit(const Result& r,uint64_t published) {
         sample.posed=tag.has_pose&&tag.translation[2]>0;
         sample.approximate=tag.approximate;
         sample.tag=tag.translation;
+        const auto body=aircraftPose(tag).camera_body;
+        sample.forward=body*ArmPoint(1,0,0);
+        sample.right=body*ArmPoint(0,1,0);
         sample.margin=tag.margin;
         sample.error=tag.error;
     }
-    {std::lock_guard<std::mutex> lock(d.mutex);if (!d.model) return;d.latest=sample;++d.revision;}
+    return sample;
+}
+
+json ArmControl::targetPacket(const Result& r,uint64_t now,uint64_t& expires) const {
+    const auto& d=*impl_;
+    std::lock_guard<std::mutex> lock(d.mutex);
+    const auto obs=observeTarget(r,now,d.config.at("target_tag_id").get<int>());
+    expires=obs.stamp+uint64_t(d.config.at("max_age_ms").get<int>())*Millisecond;
+    json out={{"frame_id",obs.frame},{"stamp_ns",obs.stamp},{"tag_id",obs.id},
+              {"valid",false},{"tag_xyz_mm",nullptr},{"yaw_error_deg",nullptr},{"yaw_ok",false}};
+    if (obs.matches!=1||!obs.posed||obs.approximate||!std::isfinite(cv::norm(obs.tag))||
+        !obs.stamp||obs.stamp>now||now>=expires) return out;
+    out["tag_xyz_mm"]=asJson(obs.tag);
+    if (d.model) out["yaw_ok"]=yawGate(obs,*d.model,d.config,&out);
+    out["valid"]=out["yaw_error_deg"].is_number();
+    return out;
+}
+
+void ArmControl::submit(const Result& r,uint64_t published) {
+    auto& d=*impl_;
+    const auto sample=observeTarget(r,published,d.target_id.load(std::memory_order_relaxed));
+    {std::lock_guard<std::mutex> lock(d.mutex);if (!d.model) return;
+        if (!d.xyGate(sample,d.config)) ++d.xy_break;
+        d.latest=sample;++d.revision;}
     d.changed.notify_one();
+}
+
+json ArmControl::recovery(const json& req) {
+    auto& d=*impl_;
+    std::lock_guard<std::mutex> lock(d.mutex);
+    auto& r=d.recovery;
+    const auto op=req.at("op").get<std::string>();
+    if(op=="protectionSnapshot"||op=="writeProtection") {
+        if(d.enabled||d.quit||d.bus||r.teaching||!d.model)
+            throw std::runtime_error("请停止追踪和示教，等待串口释放并确认工作流已导入");
+        const auto device=d.config.at("serial_device").get<std::string>();
+        if(!availablePort(device,d.mavlink)) throw std::runtime_error("机械臂串口不可用");
+        Serial port(device,d.config.at("serial_baud"));
+        return op=="writeProtection"?port.writeProtection(req):port.protectionSnapshot();
+    }
+    if(op=="teach"){
+        if(d.enabled||d.quit||!d.model||!availablePort(d.config.at("serial_device"),d.mavlink))
+            throw std::runtime_error("请停止跟踪，确认工作流和串口");
+        d.reset();d.serial_error.clear();r.teaching=true;d.enabled=true;
+    } else if(op!="status"){
+        if(!d.model) throw std::runtime_error("请先导入工作流");
+        if(op=="jaw"||op=="jawRead"){
+            if(d.quit||d.emergency||(d.enabled&&!r.teaching))
+                throw std::runtime_error("跟踪或回程正在控制夹爪，请先停止跟踪");
+            std::unique_ptr<Serial> idle;
+            Serial* port=nullptr;
+            if(d.enabled){
+                if(!d.verified||!d.bus) throw std::runtime_error("示教串口尚未就绪");
+                port=d.bus.get();
+            } else {
+                const auto device=d.config.at("serial_device").get<std::string>();
+                if(!availablePort(device,d.mavlink)) throw std::runtime_error("机械臂串口不可用");
+                idle=std::make_unique<Serial>(device,d.config.at("serial_baud"));
+                idle->verify(d.model->servos(),[]{return true;},GripperId);
+                port=idle.get();
+            }
+            d.jaw=nullptr;
+            if(op=="jaw"){
+                const bool close=req.at("close").get<bool>();
+                d.sendJaw(*port,close);
+                r.message=close?"已发送夹紧指令":"已发送张开指令";
+            } else d.jaw=port->jawState();
+        } else {
+            r.command(req,d.model->workspace().at("key"),d.model->servos(),d.enabled,
+                      d.verified&&!d.emergency&&!d.paused?d.bus.get():nullptr);
+        }
+        ++d.revision;d.changed.notify_one();
+    }
+    return {{"library",r.data},{"semi_path",r.semiPath()},
+            {"can_recover",d.enabled&&d.verified&&!d.paused&&r.active&&!r.teaching&&!r.running()&&!r.forwardBlocked&&!d.emergency&&r.data.at("mode")=="semi"&&!r.semiPath().empty()},
+            {"teaching",r.teaching},{"ready",d.verified&&r.active},
+            {"enabled",d.enabled},{"running",r.running()},{"actual",r.actual},{"goal",r.goal},{"torque",r.torque},{"jaw",d.jaw},{"limits",d.model?d.model->servos():json(nullptr)},
+            {"message",!d.serial_error.empty()?d.serial_error:r.message}};
 }
 
 void ArmControl::enable(bool value) {
@@ -850,7 +1204,9 @@ void ArmControl::enable(bool value) {
     std::lock_guard<std::mutex> lock(d.mutex);
     if (value&&(!d.model||!d.calibrated||d.quit)) throw std::runtime_error("请导入工作流并启动已标定相机");
     if (value&&!availablePort(d.config.at("serial_device"),d.mavlink)) throw std::runtime_error("所选机械臂串口不可用");
+    if (value&&d.recovery.teaching) throw std::runtime_error("请先退出示教");
     if (d.enabled==value) return;
+    if(value) d.recovery.check(d.model->workspace().at("key"));
     if (value&&d.model->levelModel()) d.return_pose=d.model->returnPose(d.config);
     d.enabled=value;
     d.serial_error.clear();
@@ -870,6 +1226,8 @@ void ArmControl::emergencyHome() {
     std::lock_guard<std::mutex> lock(d.mutex);
     if (!d.enabled||!d.model||!d.model->levelModel()||!d.model->homeTicks())
         throw std::runtime_error("请在水平跟踪启用时使用急停回程");
+    if(d.recovery.teaching) throw std::runtime_error("示教时请使用停止动作");
+    d.recovery.reset();
     d.frozen={};d.return_due=0;
     d.emergency=d.auto_blocked=d.gripper_commanded=true;
     d.manual=d.grabbing=d.closed=false;
@@ -896,7 +1254,9 @@ int ArmControl::moveGripper(bool close) {
     const auto target=d.model?(close?d.model->gripperClose():d.model->gripperOpen()):std::nullopt;
     if (!target) throw std::runtime_error(close?"请导入包含夹爪零位的工作流":"请导入包含夹爪松开位置的工作流");
     if (!d.enabled||!d.verified||!d.bus) throw std::runtime_error("请先启动追踪并等待串口核对完成");
+    if(d.recovery.teaching) throw std::runtime_error("请使用示教夹爪按钮");
     if (close) {
+        if(d.paused) throw std::runtime_error("保护暂停中");
         const auto stamp=d.result.value("frame_stamp_ns",uint64_t(0));
         if (d.frozen.ticks) throw std::runtime_error("本轮已抓取，请停止后重新启动跟踪");
         if (d.emergency) throw std::runtime_error("急停已锁定");
@@ -904,9 +1264,11 @@ int ArmControl::moveGripper(bool close) {
         if (!d.result.value("exact_reachable",false)||!d.latest.matches||
             nowNs()-stamp>=uint64_t(d.config.at("max_age_ms").get<int>())*Millisecond)
             throw std::runtime_error("目标已丢失或精确位置不可达");
+        if (!yawGate(d.latest,*d.model,d.config)) throw std::runtime_error("机头方向无效或偏差超出门限");
         d.manual=true;++d.revision;d.changed.notify_one();
         return *target;
     }
+    if(d.recovery.active) {d.recovery.forwardBlocked=true;d.recovery.cancel("已取消后续动作");}
     d.manual=d.grabbing=false;
     if (d.frozen.ticks&&!d.return_due) d.return_due=nowNs();
     d.auto_blocked=d.gripper_commanded=true;
@@ -981,11 +1343,17 @@ json ArmControl::status() const {
         else if (!d.serial_error.empty()) result["message"]=d.serial_error;
         else if (!result.contains("message"))
             result["message"]=d.model?"等待视觉目标":"请导入 Windows 机械臂工作流";
+        const bool fresh_yaw=d.model&&d.latest.stamp&&now>=d.latest.stamp&&
+            now-d.latest.stamp<uint64_t(d.config.at("max_age_ms").get<int>())*Millisecond;
+        result["xy_error_mm"]=nullptr;
+        result["xy_ok"]=fresh_yaw&&d.xyGate(d.latest,d.config,&result);
+        result["yaw_ok"]=fresh_yaw&&yawGate(d.latest,*d.model,d.config,&result);
         result["emergency"]=d.emergency;
         result["grabbing"]=d.grabbing;
         result["close_confirmed"]=d.closed;
-        result["auto_armed"]=d.enabled&&!d.auto_blocked&&d.config.at("auto_grasp").get<int>()!=0;
+        result["auto_armed"]=d.enabled&&!d.recovery.teaching&&!d.auto_blocked&&d.config.at("auto_grasp").get<int>()!=0;
         result["enabled"]=d.enabled;
+        result["motion_paused"]=d.paused;
         result["serial_verified"]=d.verified;
         result["home_available"]=home_available;
         result["level_available"]=d.model&&d.model->levelModel().has_value();
@@ -994,7 +1362,7 @@ json ArmControl::status() const {
         result["home_target_sent"]=d.level_home_target_sent;
         result["home_reached"]=d.homing&&d.homing->reached;
         result["home_actual_ticks"]=d.homing?json(d.homing->actual):json(nullptr);
-        const bool gripper_online=d.enabled&&d.verified&&d.model;
+        const bool gripper_online=d.enabled&&!d.recovery.teaching&&d.verified&&d.model;
         result["gripper_error"]=d.gripper_error;
         result["gripper_ready"]=gripper_online&&!d.frozen.ticks&&!d.emergency&&d.gripper_error.empty()&&d.model->gripperClose().has_value();
         result["gripper_release_ready"]=gripper_online&&d.model->gripperOpen().has_value();

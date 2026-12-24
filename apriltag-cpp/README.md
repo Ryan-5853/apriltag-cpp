@@ -4,6 +4,19 @@ Linux / C++17。主服务支持 USB V4L2 相机、tag36h11、带畸变的 IPPE_S
 
 新增固定地面相机的停机坪定位、可配置重心偏移、板端位置/速度 PID、板载串口 MAVLink 2 姿态与总推力输出与完整 WebUI 参数。默认目标重心在坪中心上方 300 mm，串口与控制默认关闭；详见 [停机坪控制与 PX4 接入](deploy/landing-control.md)。
 
+### 机械臂专用模式
+
+在 `config.json` 顶层设置 `"arm_only_control": true` 后重启服务。此模式不创建 MAVLink 和位置闭环线程，不打开飞控串口，仍输出 Tag 坐标。启用绑核时，机械臂线程在 `control_cpu` 上执行查表和舵机控制。当前板卡使用 CPU 4，保持采集、检测和发布的绑核设置不变。恢复飞控功能时将该项改回默认值 `false` 并重启服务，原 `landing` 参数会重新生效。
+
+查表索引随标定表加载到内存，无需转换已有标定。可在工程目录用以下命令离线验证。分别链接新旧版本的静态库，使用相同的测试源码和标定文件，将两次标准输出保存为不同文件后用 `cmp` 比较。耗时统计输出到标准错误，单位为微秒。双查表测试包含精确点、跟踪点与可达性检查，越界最近点搜索单独计时。网页的 `lookup_ms` 还包括速度和状态判断。
+
+```sh
+g++ -O2 -std=c++17 -Iinclude $(pkg-config --cflags opencv4 apriltag) tests/lookup_bench.cpp build-orangepi/libaptag_core.a $(pkg-config --libs opencv4 apriltag) -lpthread -ldl -o lookup-bench
+taskset -c 4 ./lookup-bench arm-runtime.json > /tmp/lookup-new.txt
+```
+
+### 机腹标签与姿态
+
 当前机腹标签场景采用相机仰视、画面上为北的视觉 NED / 机体 FRD 姿态：预览单独绘制黄色机头箭头与实测 Roll/Pitch/Yaw，机头为 Tag 红绿正轴夹角平分线反向。相机位置表使用飞机 FRD，正常下方相机的 D 为正。安装关系、符号、API 和测量限制见 [机腹标签与仰视 FRD 姿态](deploy/aircraft-frd.md)。旧版水平目标板坐标及曝光对照保留在 [历史相机位置与采集延迟诊断](deploy/camera-position-and-capture.md)，其印刷面朝上的假设不用于当前机腹安装。
 
 示例配置请求 640×480、YUYV（配置值 `YUY2`）、400 FPS 和 1 ms 手动曝光，网页预览上限为 15 FPS。采集线程使用 8 个 V4L2 缓冲并排空旧帧，优先处理最新图像。示例内参用于估算。当前板卡归档使用 1280×1024 相机内参。手动曝光字段为 `exposure_ms`。内参的导入路径和适用条件见 [标定归档](../calibration/README.md)。

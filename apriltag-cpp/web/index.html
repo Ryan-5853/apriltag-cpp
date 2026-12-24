@@ -37,9 +37,98 @@
     <button id="armEmergency" type="button">急停 · 开爪并回原点</button>
   </aside>
   <section class="workspace" id="panel-post-grasp" role="tabpanel" aria-labelledby="tab-post-grasp" hidden>
+    <section class="panel" id="recovery">
+      <h2>关节示教与回收</h2>
+      <div class="arm-import"><strong id="rcState" role="status"></strong>
+        <button id="rcCancel">停止下发</button><button id="rcStop">停止示教 / 停止跟踪</button>
+      </div>
+      <p id="rcNote" role="alert"></p>
+      <details id="servoHealth">
+        <summary><strong>舵机保护参数与预警 · J1–J6</strong></summary>
+        <p>停止追踪、示教及标定后读取。读取后可逐轴编辑并写入，读取本身不改变设置。电流和负载显示绝对值。</p>
+        <div class="arm-import">
+          <button type="button" id="shRead">读取六轴</button>
+          <button type="button" id="shExport" disabled>导出快照</button>
+          <span id="shNote" role="status">尚未读取</span>
+        </div>
+        <div id="shTable"></div>
+        <h3>本机预警值</h3>
+        <p>仅比对本次读数，六轴共用。留空使用各轴保护阈值。此处修改只保存在本浏览器，不写入舵机，也不会在运行中报警。</p>
+        <form id="shForm" class="arm-import">
+          <label>温度上限 °C<input type="number" name="temp" min="0" step="any"></label>
+          <label>电压下限 V<input type="number" name="low" min="0" step="any"></label>
+          <label>电压上限 V<input type="number" name="high" min="0" step="any"></label>
+          <label>电流上限 mA<input type="number" name="current" min="0" step="any"></label>
+          <label>负载上限 %<input type="number" name="load" min="0" max="100" step="any"></label>
+          <button type="submit">保存预警值</button><button type="reset">恢复各轴阈值</button>
+        </form>
+        <p id="shSaved" role="status"></p>
+      </details>
+      <div class="arm-import">
+        <label>抓取停留结束后<select id="rcMode"><option value="home">默认 · 水平回程</option><option value="manual">手动 · 示教臂转发</option><option value="semi">半自动 · 主页回收</option><option value="auto">全自动 · 预定轨迹</option></select></label>
+        <label>回收轨迹（半自动 / 全自动）<select id="rcAuto"></select></label><button id="rcSaveMode">保存模式</button>
+      </div>
+      <p class="hint">普通姿态步骤保持夹爪状态，不自动调平，也不检查笛卡尔高度或避障。先空载、低风险试跑。停止下发会保留最后目标，不会卸力或开爪。手动模式停止后需重新启动。示教期间不使用开爪回原点急停，请备好硬件急停。</p>
+      <p>五轴按原始 ticks 采样和回放，仅检查舵机硬限位。“回到标定范围”仅在手动点击时执行。停止示教会退出控制，不改变扭矩。停止下发只取消当前动作。读数为最近一次采样。</p>
+        <div class="arm-import"><button id="rcTeach">进入示教</button><button id="rcRelax">空载卸力</button><button id="rcRead">读取五轴</button><button id="rcLock">锁定五轴</button><button id="rcRecenter" disabled>回到标定范围</button></div>
+        <div id="rcFeedback" role="status"></div>
+        <div class="arm-import"><strong>J6 夹爪</strong><button id="rcOpen">张开</button><button id="rcClose">夹紧</button><button id="rcJawRead">读取夹爪</button><span id="rcJawState" role="status"></span></div>
+        <p class="hint">待机或示教时点击即执行。夹爪独立上力，五轴扭矩不变。张开前请托稳负载。</p>
+        <details open><summary><strong>1　空载示教</strong></summary>
+        <p>托稳空载臂，卸力一次。每次拖到新位置后输入不同名称并采集，可连续保存全部点。</p>
+        <div class="arm-import"><label>空载点名称<input id="rcName" maxlength="24" placeholder="例如　提起"></label><button id="rcEmpty">采集新空载点</button></div></details>
+      <details open><summary><strong>2　逐点带载补偿</strong></summary>
+        <p>先锁定并确认支撑。切换点只切换记录，不会移动。确认路径后定位，按实际负载微调，再保存到所选点。未补偿时使用空载目标定位，带载可能下垂。</p>
+        <strong id="rcProgress"></strong>
+        <div class="arm-import"><button id="rcPrev">上一点</button><label>目标点<select id="rcPoint"></select></label><button id="rcNext">下一点</button><button id="rcPending">下一个待补偿</button></div>
+        <div id="rcValues" style="white-space:pre-line;overflow-wrap:anywhere"></div>
+        <div class="arm-import"><button id="rcLocate">按空载目标定位</button></div>
+        <div class="arm-import"><label>微调步长<select id="rcStep"><option>1</option><option>3</option><option>6</option><option>12</option></select></label>ticks / 次 · 约 0.088° / tick</div>
+        <div id="rcAxes"></div>
+        <p class="hint">实际值为上次读取时的位置。微调累加到舵机目标，带载采集同时保存指令和实际位置。回放使用指令值，最后一步发出后开始计时，不等待实测到位。</p>
+        <button id="rcLoaded">保存当前点带载补偿</button>
+      </details>
+      <h3>3　轨迹库与试跑</h3>
+      <div class="arm-import"><label>已保存轨迹<select id="rcPath"></select></label><button id="rcEdit">编辑轨迹</button><button id="rcRun" class="secondary">运行已保存轨迹</button><button id="rcDrop" class="secondary">删除轨迹</button></div>
+      <p id="rcPreview" class="hint"></p>
+      <p class="hint">试跑会实际移动机械臂并执行夹爪事件。半自动模式在运行总览点“回收”。</p>
+      <h3>4　轨迹编辑器</h3>
+      <p class="hint">抓取后保持夹紧，只有释放事件会张开夹爪。独立等待不会移动关节或改变夹爪状态。</p>
+      <div class="arm-import"><label>轨迹名称<input id="rcTitle" maxlength="24" placeholder="输入新名称可另存"></label><button id="rcSave">保存轨迹</button><button id="rcUndo" class="secondary" disabled>撤销</button><button id="rcClear" class="secondary">新建草稿</button></div>
+      <p class="hint">编辑不会驱动机械臂。单步 ticks 只改当前步骤，恢复原值可重新跟随姿态库。等待从指令下发后计时。</p>
+      <div class="arm-import"><label>新姿态<select id="rcEditorPoint"></select></label><label>版本<select id="rcVersion"><option value="empty">空载</option><option value="loaded">带载补偿</option></select></label><label>插入位置<select id="rcInsert"><option value="end">末尾</option></select></label></div>
+      <div class="arm-import"><button id="rcAdd">＋ 姿态</button><button id="rcAddRelease" class="secondary">＋ 释放夹爪</button><button id="rcAddClamp" class="secondary">＋ 夹紧夹爪</button><label>等待 / ms<input type="number" id="rcDelay" value="500" min="1" max="60000"></label><button id="rcAddWait" class="secondary">＋ 等待</button></div>
+      <div id="rcSummary" role="status"></div>
+      <ol id="rcRows"></ol>
+      <div class="arm-import" id="rcFooter" hidden><button id="rcSaveBottom">保存轨迹</button><button id="rcUndoBottom" class="secondary">撤销</button><span class="hint" id="rcBottomStatus"></span></div>
+      <details><summary>单点回放与删除</summary>
+      <div class="arm-import"><span id="rcSelected"></span><label>回放版本<select id="rcSingleVersion"><option value="empty">空载</option><option value="loaded">带载补偿</option></select></label><label>停留 / ms<input type="number" id="rcWait" value="0" min="0" max="60000"></label><button id="rcGo">下发所选姿态</button><button id="rcDelete" class="secondary">删除所选点</button></div></details>
+      <style>
+      #rcSummary{color:var(--accent);margin:16px 0 8px}
+      #rcRows{padding:0;display:grid;gap:9px;list-style:none}
+      #rcRows li{padding:12px;background:var(--surface-raised);border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:8px;min-width:0}
+      #rcRows li.wait{border-left-color:var(--warning)}
+      #rcRows li.clamp,#rcRows li.release{border-left-color:#90bff9}
+      #rcRows .step-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+      #rcRows .step-line strong{margin-right:auto}
+      #rcRows button{padding:5px 10px;min-height:32px;font-size:13px}
+      #rcRows .arm-import{gap:9px;margin-top:8px}
+      #rcRows input,#rcDelay,#rcWait{width:96px}
+      #rcRows details{margin:10px 0 0;padding:0;border:0}
+      #rcRows summary{cursor:pointer;color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+      #rcRows .ticks{display:grid;grid-template-columns:repeat(auto-fit,minmax(80px,1fr))}
+      #rcRows .ticks input{width:100%;min-width:0}
+      #rcRows input:invalid{border-color:var(--error)}
+      #rcRows .remove{color:var(--error)}
+      #recovery select{max-width:100%}
+      #recovery .arm-import label{min-width:0;max-width:100%}
+      #rcInsert{width:235px}
+      #rcPreview{overflow-wrap:anywhere}
+      </style>
+    </section>
     <section class="panel">
-      <h2>抓取后行为</h2>
-      <p>手动与自动抓取都锁定触发时的精确点。发送最后一步伸出指令后开始计时，停留结束后保持夹紧，水平返回设定姿态。</p>
+      <h2>抓取停留与默认回程</h2>
+      <p>手动与自动抓取都锁定触发时的精确点。发送最后一步伸出指令后开始计时，停留结束后按已保存模式接管。回程速度和返回姿态仅用于默认水平回程。</p>
       <form id="postForm">
         <fieldset class="arm-fields" disabled>
           <label>停留时间 / ms<input name="post_wait_ms" type="number" min="0" max="60000" required></label>
@@ -84,7 +173,10 @@
         <div>
           <p id="armState" class="feedback" role="status">等待读取机械臂状态</p>
           <dl class="arm-readings">
+            <dt>Tag ΔX / ΔY · mm</dt><dd id="armXY">—</dd>
             <dt>水平 / 垂直速度 · mm/s</dt><dd id="armVelocity">—</dd>
+            <dt>机械臂 / 机头 yaw · °</dt><dd id="armYaw">—</dd>
+            <dt>机头 − 机械臂 · °</dt><dd id="armYawError">—</dd>
             <dt>抓取模式 / 已稳定</dt><dd id="armMode">—</dd>
             <dt>原始 Tag XYZ / mm</dt><dd id="armTag">—</dd>
             <dt>追踪目标光学 XYZ / mm</dt><dd id="armOptical">—</dd>
@@ -99,10 +191,12 @@
             <button id="armStart" type="button" disabled>开始跟踪</button>
             <button id="armStop" class="secondary" type="button" disabled>停止发送</button>
             <button id="armGrasp" type="button" aria-describedby="armGraspFeedback" disabled>手动抓取</button>
+            <button id="rcRecover" type="button" aria-describedby="rcRecoverInfo" hidden disabled>回收</button>
             <button id="armRelease" class="secondary" type="button" aria-describedby="armGraspFeedback" disabled>快速松开</button>
           </div>
+          <p id="rcRecoverInfo" class="feedback" role="status" hidden></p>
           <p id="armGraspFeedback" class="feedback" role="status">等待读取夹爪状态</p>
-          <p class="hint">精确点或跟踪点 H 低于 <strong id="armMinHeight">—</strong> mm 时立即水平回原点。<a href="#post-grasp" data-tab-link>抓取后行为</a></p>
+          <p class="hint">精确点或跟踪点 H 低于 <strong id="armMinHeight">—</strong> mm 或高于 <strong id="armMaxHeight">—</strong> mm 时立即水平回原点。<a href="#post-grasp" data-tab-link>抓取后行为</a></p>
           <p id="armHomeHint" class="hint">停止发送时，舵机保持最后收到的目标和扭矩状态。</p>
           <details id="armSettings">
             <summary>跟踪距离、自动抓取与工作流</summary>
@@ -113,18 +207,24 @@
             </div>
             <p id="armWorkflow" class="hint">尚未导入工作流</p>
             <p class="hint">精确点沿用臂端到飞机的标定。跟踪时从精确点向旋转中心水平退让，可叠加左右和高度偏移。抓取时撤销这三项偏移并收紧夹爪。</p>
-            <p class="hint">自动抓取要求精确点可达，且两项速度连续达标。每次启动最多自动抓取一次，抓取后停止跟随，下一轮请停止并重新启动。开始前请确认夹爪已张开。</p>
+            <p class="hint">自动抓取要求精确点可达，且水平和垂直速度、yaw 误差、Tag 相对悬停目标的 X 和 Y 偏差均须连续达标。任一轴超限即重新计时。手动抓取也须满足 yaw 门限。每次启动最多自动抓取一次，抓取后停止跟随，下一轮请停止并重新启动。开始前请确认夹爪已张开。</p>
+            <p class="hint">yaw 以标定水平面 +X 为零，俯视顺时针为正。机械臂方向从扇形圆心指向目标 Tag。校准时停止追踪，将飞机水平放置、机头沿半径朝外，安装补偿填入原补偿减去当前误差（折回 ±180°）。保存后确认误差接近 0°。</p>
             <form id="armForm">
               <fieldset class="arm-fields" disabled>
                 <label>回原点高度下限 H / mm<input name="min_height_mm" type="number" min="0" max="3000" step="1" required></label>
+                <label>回原点高度上限 H / mm<input name="max_height_mm" type="number" min="0" max="3000" step="1" required></label>
                 <label>跟踪后退 / mm<input name="track_back_mm" type="number" min="0" max="500" step="any" required></label>
                 <label>跟踪左正右负 / mm<input name="track_left_mm" type="number" min="-500" max="500" step="any" required></label>
                 <label>跟踪上正下负 / mm<input name="track_up_mm" type="number" min="-500" max="500" step="any" required></label>
                 <label>水平速度上限 / mm/s<input name="horizontal_mm_s" type="number" min="0" max="10000" step="1" required></label>
                 <label>垂直速度上限 / mm/s<input name="vertical_mm_s" type="number" min="0" max="10000" step="1" required></label>
+                <label>机头安装补偿 / °<input name="yaw_offset_deg" type="number" min="-180" max="180" step="any" required></label>
+                <label>yaw 误差上限 / °<input name="yaw_tolerance_deg" type="number" min="0" max="180" step="any" required></label>
+                <label>自动抓取 X、Y 各轴容差 / ±mm<input name="xy_tolerance_mm" type="number" min="0" max="10000" step="1" required></label>
                 <label>连续达标 / ms<input name="stable_ms" type="number" min="0" max="5000" step="1" required></label>
                 <label>抓取速度 / ticks/s<input name="grasp_speed" type="number" min="100" max="2400" step="1" required></label>
-                <label>自动抓取<select name="auto_grasp"><option value="0">关闭 · 仅手动</option><option value="1">启用 · 速度达标后抓取</option></select></label>
+                <label>抓取腕部上抬 / ticks<input name="grasp_wrist_lift_ticks" type="number" min="-150" max="150" step="1" required><small>正值上抬，负值下压，0 关闭。仅手动和自动抓取时生效。</small></label>
+                <label>自动抓取<select name="auto_grasp"><option value="0">关闭 · 仅手动</option><option value="1">启用 · 速度、方向和位置达标后抓取</option></select></label>
                 <label>串口<select name="serial_device" required></select></label>
                 <label>波特率 / bit/s<input name="serial_baud" type="number" min="38400" max="3000000" step="1" required></label>
                 <label>目标 Tag ID<input name="target_tag_id" type="number" min="0" max="586" step="1" required></label>
@@ -403,7 +503,7 @@
 <script src="/static/settings.js?v=roi1"></script>
 <script src="/static/app.js?v=localperf2"></script>
 <script src="/static/performance.js?v=workspace1"></script>
-<script src="/static/arm.js?v=12"></script>
-<script src="/static/arm-calibration.js"></script>
+<script src="/static/arm.js?v=16"></script>
+<script src="/static/recovery.js?v=20261222i"></script><script src="/static/servo-health.js?v=2"></script><script src="/static/arm-calibration.js"></script>
 </body>
 </html>

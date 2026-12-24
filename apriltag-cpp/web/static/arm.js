@@ -34,7 +34,7 @@
     form.querySelector('fieldset').disabled = busy || !state || state.enabled;
     byId('armStart').disabled = busy || dirty || postDirty || !state?.level_available || !available || state.enabled || wantedPort !== configuredPort;
     byId('armStop').disabled = busy || !state?.enabled;
-    byId('armGrasp').disabled = busy || !state?.gripper_ready || !state.exact_reachable || state.grabbing || state.close_confirmed;
+    byId('armGrasp').disabled = busy || !state?.gripper_ready || !state.exact_reachable || !state.yaw_ok || state.grabbing || state.close_confirmed;
     byId('armRelease').disabled = busy || !state?.gripper_release_ready;
     const graspStatus = state?.gripper_error || graspFeedback || graspAvailability();
     if (byId('armGraspFeedback').textContent !== graspStatus) text('armGraspFeedback', graspStatus);
@@ -144,11 +144,12 @@
     badge.dataset.tone = data.serial_error || data.in_range === false ? 'error' :
       (data.in_range ? 'ok' : 'pending');
     byId('armAbortBar').hidden = !data.enabled;
-    const phase = {extending:'锁定伸出',holding:'停留中',returning:'水平回程',done:'回程指令已发送'};
+    const phase = {recovery:data.message,extending:'锁定伸出',holding:'停留中',returning:'水平回程',done:'回程指令已发送'};
     if (data.emergency || data.post_state || data.height_blocked)
       badge.textContent = data.emergency ? '急停锁定' : data.height_blocked ? (data.enabled ? '高度保护 · 回原点' : '高度限制') : phase[data.post_state];
     text('abortStatus', data.emergency ? data.message + (data.gripper_error || '') : data.post_state ? phase[data.post_state] : '');
     text('armMinHeight', data.config.min_height_mm);
+    text('armMaxHeight', data.config.max_height_mm);
     post.elements.post_h_mm.min = data.config.min_height_mm;
     if (!postDirty) for (const field of post.querySelectorAll('[name]')) field.value = data.config[field.name];
     if (data.enabled) text('postFeedback', '停止发送后可修改参数。');
@@ -156,7 +157,14 @@
     text('armState', data.message + (data.remaining_ms ? ' · '+data.remaining_ms+' ms' : ''));
     const mode = data.close_confirmed ? '已下发收紧' : data.grabbing ? '抓取中' :
       data.auto_armed ? '自动待命' : !data.enabled && data.config.auto_grasp ? '自动 · 未启动' : '手动';
+    text('armYaw', vector([data.arm_yaw_deg, data.aircraft_yaw_deg]));
+    text('armYawError', Number.isFinite(data.yaw_error_deg)
+      ? number(data.yaw_error_deg, 2) + ' / ±' + data.config.yaw_tolerance_deg + ' · ' + (data.yaw_ok ? '达标' : '超限')
+      : '— · 等待有效位姿');
     text('armMode', mode + ' / ' + (data.stable_ms ?? 0) + ' ms');
+    text('armXY', Array.isArray(data.xy_error_mm)
+      ? vector(data.xy_error_mm) + ' · ±' + data.config.xy_tolerance_mm + ' · ' + (data.xy_ok ? '达标' : '超限')
+      : '—');
     text('armVelocity', [data.horizontal_mm_s, data.vertical_mm_s].map(v => number(v)).join(' / '));
     if (data.close_confirmed) graspFeedback = '夹爪收紧指令已确认，实际抓取结果请现场确认';
     else if (!busy && graspFeedback.startsWith('夹爪收紧指令已确认')) graspFeedback = '';
@@ -231,7 +239,12 @@
     } catch(e) {text('postFeedback',e.message);}
     finally {busy=false;actions();}
   };
-  form.addEventListener('input', () => { dirty = true; actions(); });
+  form.addEventListener('input', () => {
+    dirty = true;
+    const {min_height_mm: low, max_height_mm: high} = form.elements;
+    high.setCustomValidity(high.valueAsNumber < low.valueAsNumber ? '高度上限不能低于下限' : '');
+    actions();
+  });
   form.addEventListener('submit', event => {
     event.preventDefault();
     const body = Object.fromEntries([...new FormData(form)].map(([key, value]) =>

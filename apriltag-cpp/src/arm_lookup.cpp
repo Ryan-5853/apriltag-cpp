@@ -39,6 +39,7 @@ template<int N> class Mesh {
     V lower_,scale_;
     std::vector<V> points_;
     std::vector<Ticks> ticks_;
+    std::map<Ticks,size_t> exact_;
     std::vector<Quaternion> rotations_;
     std::vector<Cell> cells_;
     std::vector<int> order_;
@@ -114,6 +115,7 @@ public:
         if (rotations_.size()!=ticks_.size() || positions.size()!=ticks_.size())
             throw std::runtime_error("姿态查表数据不完整");
         for (int d=0;d<N;++d) if (scale_[d]<=0) throw std::runtime_error("姿态查表比例无效");
+        for(size_t i=0;i<ticks_.size();++i) exact_.emplace(ticks_[i],i);
         for (auto ticks:ticks_) {
             V p;
             for (int i=0;i<N;++i) p[i]=(ticks[i]-lower_[i])/scale_[i];
@@ -142,8 +144,8 @@ public:
     Quaternion at(size_t index) const { return rotations_[index]; }
 
     std::optional<Quaternion> lookup(Ticks ticks) const {
-        auto exact=std::find(ticks_.begin(),ticks_.end(),ticks);
-        if (exact!=ticks_.end()) return rotations_[exact-ticks_.begin()];
+        auto exact=exact_.find(ticks);
+        if (exact!=exact_.end()) return rotations_[exact->second];
         if (nodes_.empty()) return {};
         V point;
         for (int i=0;i<N;++i) point[i]=(ticks[i]-lower_[i])/scale_[i];
@@ -281,6 +283,12 @@ struct ArmLookup::Data {
             const double x=p[0]-pivot[0],y=p[1]-pivot[1];
             orbits.push_back({std::hypot(x,y),std::atan2(y,x)-base_yaw*Pi/180.,p[2],i});
         }
+        order.resize(tag_positions.size());
+        std::iota(order.begin(),order.end(),0);
+        buildTags(0,order.size(),0);
+        std::vector<size_t> ids(parts.size());
+        std::iota(ids.begin(),ids.end(),0);
+        split({-extent,-extent},{extent,extent},std::move(ids),10);
         meta["name"]=j.at("name");meta["model_frame"]=j.at("model_frame");
         meta["center_camera_mm"]=array(center);meta["aircraft_offset_mm"]=standoff;
     }
@@ -289,11 +297,84 @@ struct ArmLookup::Data {
         return {static_cast<int64_t>(std::nearbyint(xy[0]*1e8)),static_cast<int64_t>(std::nearbyint(xy[1]*1e8))};
     }
 
+    // Exclude a part only when a whole box fails one of its half-spaces.
+    // Leaves still apply the original point test, including its tolerance.
+    struct Region {
+        Point2 mid;
+        std::array<size_t,4> child{};
+        std::vector<size_t> ids;
+    };
+    std::vector<Region> regions;
+    static constexpr double extent=2048.;
+    size_t split(Point2 lo,Point2 hi,std::vector<size_t> ids,int depth) {
+        const auto id=regions.size();
+        regions.emplace_back();
+        if(ids.size()<=10||depth==0||regions.size()>32000) {
+            regions[id].ids=std::move(ids);
+            return id;
+        }
+        const auto mid=regions[id].mid=(lo+hi)*.5;
+        for(int k=0;k<4;++k) {
+            Point2 a{k&1?mid[0]:lo[0],k&2?mid[1]:lo[1]};
+            Point2 b{k&1?hi[0]:mid[0],k&2?hi[1]:mid[1]};
+            std::vector<size_t> keep;
+            for(auto i:ids) {
+                bool possible=true;
+                for(auto f:parts[i]) {
+                    if(f.dot({f[0]<0?b[0]:a[0],f[1]<0?b[1]:a[1],1})>1.01e-8) {
+                        possible=false;
+                        break;
+                    }
+                }
+                if(possible) keep.push_back(i);
+            }
+            const auto child=split(a,b,std::move(keep),depth-1);
+            regions[id].child[k]=child;
+        }
+        return id;
+    }
+
+    std::vector<size_t> order;
+    using Ranks=std::array<std::pair<double,size_t>,3>;
+    void buildTags(size_t begin,size_t end,int axis) {
+        if(begin==end) return;
+        auto mid=(begin+end)/2;
+        std::nth_element(order.begin()+begin,order.begin()+mid,order.begin()+end,
+            [&](size_t i,size_t j){return tag_positions[i][axis]<tag_positions[j][axis];});
+        buildTags(begin,mid,(axis+1)%3);
+        buildTags(mid+1,end,(axis+1)%3);
+    }
+    void closest(ArmPoint point,Ranks& ranks,size_t begin,size_t end,int axis) const {
+        if(begin==end) return;
+        const auto mid=(begin+end)/2,i=order[mid];
+        const auto delta=tag_positions[i]-point;
+        const auto rank=std::make_pair(delta.dot(delta),i);
+        auto at=std::lower_bound(ranks.begin(),ranks.end(),rank);
+        if(at!=ranks.end()) {
+            std::move_backward(at,ranks.end()-1,ranks.end());
+            *at=rank;
+        }
+        const double dx=delta[axis];
+        const bool left=dx>=0;
+        closest(point,ranks,left?begin:mid+1,left?mid:end,(axis+1)%3);
+        // Equal distances must still compete by original sample index.
+        if(dx*dx<=ranks.back().first)
+            closest(point,ranks,left?mid+1:begin,left?end:mid,(axis+1)%3);
+    }
+
     bool contains(Point2 uv) const {
-        auto inside=std::any_of(parts.begin(),parts.end(),[&](const auto& part){
+        auto test=[&](const auto& part){
             return std::all_of(part.begin(),part.end(),[&](ArmPoint face){return face.dot({uv[0],uv[1],1})<=1e-8;});
-        });
-        return inside || anchors.count(key(uv));
+        };
+        if(std::abs(uv[0])<=extent&&std::abs(uv[1])<=extent) {
+            auto node=&regions.front();
+            while(node->child[0]) {
+                int k=(uv[0]>=node->mid[0])+2*(uv[1]>=node->mid[1]);
+                node=&regions[node->child[k]];
+            }
+            for(auto i:node->ids) if(test(parts[i])) return true;
+        } else if(std::any_of(parts.begin(),parts.end(),test)) return true;
+        return anchors.count(key(uv));
     }
 
     template<class F> bool intersections(ArmPoint point,F accept) const {
@@ -373,9 +454,12 @@ struct ArmLookup::Data {
         return {};
     }
 
-    bool pointInLimits(const std::array<int,4>& ticks) const {
+    bool pointInLimits(const std::array<int,4>& ticks,bool postReturn=false) const {
         for (int i=0;i<6;++i) {
-            auto limits=servo.at(i).at("calibrated_limits").get<std::array<int,2>>();
+            const auto& axis=servo.at(i);
+            const auto limits=postReturn
+                ?std::array<int,2>{axis.at("min_ticks").get<int>(),axis.at("max_ticks").get<int>()}
+                :axis.at("calibrated_limits").get<std::array<int,2>>();
             auto q=i<4?ticks[i]:fixed[i-4];
             if (q<limits[0]||q>limits[1]||q<0||q>4095) return false;
         }
@@ -392,6 +476,7 @@ const std::optional<ArmLevelModel>& ArmLookup::levelModel() const {return data_-
 std::optional<int> ArmLookup::gripperClose() const {return data_->gripper_close;}
 std::optional<int> ArmLookup::gripperOpen() const {return data_->gripper_open;}
 
+ArmPoint ArmLookup::radial(ArmPoint tag) const {return aligned(tag-data_->center);}
 ArmPoint ArmLookup::aligned(ArmPoint delta) const {return data_->rotation*delta;}
 
 ArmPoint ArmLookup::trackingPoint(ArmPoint exact,ArmPoint gap) const {
@@ -424,17 +509,17 @@ std::array<int,4> ArmLookup::returnPose(const json& config) const {
         const ArmPoint uvh(config.at("post_u_mm").get<double>(),config.at("post_v_mm").get<double>(),
                            config.at("post_h_mm").get<double>());
         const auto solution=d.solve(d.origin+d.axes.t()*uvh,d.home);
-        if (!solution||uvh[2]<config.at("min_height_mm").get<int>()||!d.pointInLimits(solution->ticks))
+        if (!solution||uvh[2]<config.at("min_height_mm").get<int>()||!d.pointInLimits(solution->ticks,true))
             throw std::runtime_error("抓取后姿态不可达，请检查 U/V/H 和关节限位");
         ticks=solution->ticks;
     }
     ticks[3]=d.level_model->wrist(ticks[1],ticks[2]);
-    if (!d.pointInLimits(ticks)) throw std::runtime_error("抓取后姿态无法保持水平");
+    if (!d.pointInLimits(ticks,true)) throw std::runtime_error("抓取后姿态无法保持水平");
     return ticks;
 }
 
 // Validate every projection with the inverse model, including wrist and H.
-ArmLookupResult ArmLookup::nearest(ArmPoint target,std::optional<int> yaw,const ArmLookupResult& previous,double min_height) const {
+ArmLookupResult ArmLookup::nearest(ArmPoint target,std::optional<int> yaw,const ArmLookupResult& previous,double min_height,double max_height) const {
     const auto& d=*data_;
     const auto desired=aligned(target)+d.origin;
     const double heading=std::atan2(desired[1]-d.pivot[1],desired[0]-d.pivot[0]);
@@ -447,20 +532,20 @@ ArmLookupResult ArmLookup::nearest(ArmPoint target,std::optional<int> yaw,const 
         ranks.push_back({delta.dot(delta),p,index});
     };
     for(const auto& arc:d.orbits) {
-        if ((d.axes*(d.full.positions[arc.index]-d.origin))[2]<min_height) continue;
+        if (!trackingHeightAllowed((d.axes*(d.full.positions[arc.index]-d.origin))[2],min_height,max_height)) continue;
         const double a=middle+std::remainder(heading-arc.phase-middle,2*Pi);
         const double margin=std::min(.01,(d.angles.back()-d.angles.front())*.1);
         const double theta=arc.phase+std::clamp(a,d.angles.front()+margin,d.angles.back()-margin);
         add({d.pivot[0]+arc.radius*std::cos(theta),d.pivot[1]+arc.radius*std::sin(theta),arc.height},arc.index);
     }
     for(size_t i=0;i<d.tag_positions.size();++i)
-        if ((d.axes*(d.full.positions[i]-d.origin))[2]>=min_height) add(d.tag_positions[i],i);
+        if (trackingHeightAllowed((d.axes*(d.full.positions[i]-d.origin))[2],min_height,max_height)) add(d.tag_positions[i],i);
     auto end=ranks.begin()+std::min<size_t>(32,ranks.size());
     std::partial_sort(ranks.begin(),end,ranks.end(),[](const auto& a,const auto& b){return a.distance<b.distance;});
     ArmLookupResult best;
     double score=1e100;
     auto accept=[&](ArmLookupResult r){
-        if (!reachable(r)||!r.uvh||!((*r.uvh)[2]>=min_height)) return false;
+        if (!reachable(r)||!r.uvh||!trackingHeightAllowed((*r.uvh)[2],min_height,max_height)) return false;
         const double change=previous.ticks?cv::norm(*r.target_camera-*previous.target_camera):0.;
         const double cost=cv::norm(*r.target_camera-target)+.12*std::min(change,40.);
         if (cost<score) {score=cost;best=r;}
@@ -492,9 +577,13 @@ ArmLookupResult ArmLookup::nearest(ArmPoint target,std::optional<int> yaw,const 
             const auto direction=delta/distance;
             const auto inward=(start-target)/std::max(1.,cv::norm(start-target));
             auto step=[&](ArmPoint v) {
-                const auto p=start+v/std::max(1.,cv::norm(v)/10.);
+                // Match the board's original fused multiply-add even when
+                // inlining changes after rebuilding the search index.
+                const double scale=1./std::max(1.,cv::norm(v)/10.);
+                ArmPoint p;
+                for(int i=0;i<3;++i) p[i]=std::fma(v[i],scale,start[i]);
                 auto trial=query(p,yaw,previous.offset,ArmPoint(0,0,0));
-                if (!reachable(trial)||!trial.uvh||!((*trial.uvh)[2]>=min_height)) return false;
+                if (!reachable(trial)||!trial.uvh||!trackingHeightAllowed((*trial.uvh)[2],min_height,max_height)) return false;
                 best=trial;
                 return true;
             };
@@ -506,7 +595,8 @@ ArmLookupResult ArmLookup::nearest(ArmPoint target,std::optional<int> yaw,const 
                 ArmPoint v(0,0,0);v[k]=5.;
                 if (step(5.*direction+v)||step(5.*direction-v)) return best;
             }
-            return previous;
+            if (previous.uvh && trackingHeightAllowed((*previous.uvh)[2],min_height,max_height)) return previous;
+            return {};
         }
     }
     return best;
@@ -557,16 +647,6 @@ ArmLookupResult ArmLookup::query(ArmPoint tag,std::optional<int> yaw,std::option
         if (auto s=d.solve(point,branch)) solved(*s);else out.reason="目标超出已标定的三维可查询范围";
         return out;
     }
-    std::array<std::pair<double,size_t>,3> nearest;
-    nearest.fill({std::numeric_limits<double>::infinity(),d.tag_positions.size()});
-    for (size_t i=0;i<d.tag_positions.size();++i) {
-        const auto delta=d.tag_positions[i]-point;
-        const auto rank=std::make_pair(delta.dot(delta),i);
-        auto at=std::lower_bound(nearest.begin(),nearest.end(),rank);
-        if (at==nearest.end()) continue;
-        std::move_backward(at,nearest.end()-1,nearest.end());
-        *at=rank;
-    }
     auto converge=[&](ArmPoint offset) {
         for (int i=0;i<12;++i) {
             const auto s=d.solve(point-offset,branch);
@@ -582,6 +662,9 @@ ArmLookupResult ArmLookup::query(ArmPoint tag,std::optional<int> yaw,std::option
         return false;
     };
     if (seed&&converge(*seed)) return out;
+    Data::Ranks nearest;
+    nearest.fill({std::numeric_limits<double>::infinity(),d.tag_positions.size()});
+    d.closest(point,nearest,0,d.order.size(),0);
     for (const auto& rank:nearest)
         if (rank.second<d.measured_offsets.size()&&converge(d.measured_offsets[rank.second])) return out;
     if (nearest.front().second<d.measured_offsets.size())

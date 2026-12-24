@@ -15,6 +15,10 @@ struct Sample {
 struct Shared {
     uint64_t magic=0;
     pthread_mutex_t packet_mu;pthread_cond_t packet_cv;
+    std::atomic<int> target_clients{0};
+    char target[1024];
+    size_t target_size=0;
+    uint64_t target_expires=0;
     uint64_t coordinate_seq=0,preview_seq=0;
     size_t status_size=0,coordinate_size=0,jpeg_size=0;
     char status[StatusCapacity],coordinates[CoordinatesCapacity];uint8_t jpeg[JpegCapacity];
@@ -39,7 +43,7 @@ public:
     explicit PacketLock(Shared& s);
     ~PacketLock(){pthread_mutex_unlock(&s_.packet_mu);}
 };
-void publishPackets(Shared& s,const std::string& coordinates,const std::string& status);
+void publishPackets(Shared& s,const std::string& coordinates,const std::string& status,const std::string& target={},uint64_t expires=0);
 void publishJpeg(Shared& s,const std::vector<uchar>& jpeg);
 std::string statusPacket(Shared& s);
 std::string coordinatesPacket(Shared& s);

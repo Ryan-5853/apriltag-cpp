@@ -33,13 +33,18 @@ public:
     explicit ArmLookup(const json& table);
     ArmLookupResult query(ArmPoint tag, std::optional<int> yaw={}, std::optional<ArmPoint> seed={},
                           std::optional<ArmPoint> extension={}) const;
+    ArmPoint radial(ArmPoint tag) const;
     ArmPoint aligned(ArmPoint delta) const;
     ArmPoint trackingPoint(ArmPoint exact, ArmPoint gap) const;
     bool reachable(ArmLookupResult& result) const;
     std::array<int,4> returnPose(const json& config) const;
     static constexpr int DefaultMinHeight=250;
+    static constexpr int DefaultMaxHeight=400;
+    static constexpr bool trackingHeightAllowed(double h,double minimum,double maximum=DefaultMaxHeight) {
+        return h>=minimum && h<=maximum;
+    }
     ArmLookupResult nearest(ArmPoint target,std::optional<int> yaw,
-                            const ArmLookupResult& previous={},double min_height=DefaultMinHeight) const;
+                            const ArmLookupResult& previous={},double min_height=DefaultMinHeight,double max_height=DefaultMaxHeight) const;
     json workspace() const;
     json slice(int index) const;
     const json& servos() const;
@@ -63,8 +68,10 @@ class ArmControl {
 public:
     explicit ArmControl(const Config& config, const std::string& config_path);
     ~ArmControl();
+    json targetPacket(const Result& result, uint64_t now, uint64_t& expires) const;
     void submit(const Result& result, uint64_t published);
     void enable(bool value);
+    json recovery(const json& request);
     void emergencyHome();
     void checkReturn(const json& config) const;
     int moveGripper(bool close);
