@@ -1,3 +1,4 @@
+#include <atomic>
 #pragma once
 #include "common.hpp"
 #include <optional>
@@ -71,7 +72,8 @@ public:
     json targetPacket(const Result& result, uint64_t now, uint64_t& expires) const;
     void submit(const Result& result, uint64_t published);
     void enable(bool value);
-    json recovery(const json& request);
+    bool launchActive() const;
+    json recovery(const json& request,std::atomic<bool>* ready=nullptr);
     void emergencyHome();
     void checkReturn(const json& config) const;
     int moveGripper(bool close);

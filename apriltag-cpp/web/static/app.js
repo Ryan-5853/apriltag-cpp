@@ -260,7 +260,6 @@ function boardCoreRoles(config, active) {
   add([config.publish_cpu], '坐标发布');
   add([config.preview_cpu], '视频预览');
   add([config.capture_cpu], '相机采集与解码');
-  add([config.control_cpu], 'MAVLink 与位置闭环');
   add(active?.lane_cpus?.length > 1 ? active.lane_cpus.flat()
     : [config.detect_cpu, ...(config.worker_cpus || [])], '前台 Tag 检测');
   if (config.background_discovery && config.roi_enabled) {
@@ -274,7 +273,7 @@ function boardThreadTask(thread, isEngine, frontWorkers, backgroundWorkers) {
   if (backgroundWorkers.has(thread.tid) || thread.name === 'apt-discover') return '后台全图搜索';
   if (frontWorkers.has(thread.tid) || /^apt-detect\d+$/.test(thread.name)) return '前台 Tag 检测';
   return {'apt-capture':'相机采集与解码', 'apt-publish':'坐标发布',
-    'apt-preview':'视频预览', 'apt-mavlink':'MAVLink 与位置闭环'}[thread.name] || '引擎其他线程';
+    'apt-preview':'视频预览'}[thread.name] || '引擎其他线程';
 }
 
 function renderBoardPerformance(runtime) {

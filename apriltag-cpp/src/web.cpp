@@ -163,7 +163,13 @@ static auto resultStream(Shared& shared, std::atomic<int>& clients, const char* 
                 message = "id: ";
                 message += std::to_string(seq);
                 message += event_header;
-                message += packet;
+                if(target){
+                    // Read the operator's latch at delivery time, independently of target validity.
+                    message.append(packet,0,packet.size()-1);
+                    message += shared.arm_ready.load() ? R"(,"arm_ready":true)" : R"(,"arm_ready":false)";
+                    message += shared.child_power_off.load() ? R"(,"child_power_off":true})"
+                                                            : R"(,"child_power_off":false})";
+                } else message += packet;
                 message += "\n\n";
                 return sink.write(message.data(),message.size());
             },[&clients](bool){--clients;});
@@ -319,7 +325,6 @@ int runWeb(Shared& shared,const std::string& runtime,const std::string& web,cons
         data["detection_clients"]=detection_clients.load();
         reply(res,data);
     });
-    server.Get("/api/control",[&](const auto&,auto& res){reply(res,rpc(runtime,{{"action","control_status"}}));});
     server.Get("/api/arm",[&](const auto&,auto& res){reply(res,rpc(runtime,{{"action","arm_status"}}));});
     server.Get("/api/arm/calibration", [](const auto&, auto& res) {
         reply(res, {{"running", calibrationRunning()}});
@@ -400,7 +405,6 @@ int runWeb(Shared& shared,const std::string& runtime,const std::string& web,cons
         }catch(const std::exception& e){reply(res,{{"error",e.what()}},400);}
     };};
     server.Post("/api/config",command("config"));server.Post("/api/camera/start",command("camera_start"));server.Post("/api/camera/stop",command("camera_stop"));
-    server.Post("/api/control/start",command("control_start"));server.Post("/api/control/stop",command("control_stop"));
     server.Post("/api/arm/recovery",command("arm_recovery"));
     server.Post("/api/arm/config",command("arm_config"));
     server.Post("/api/arm/clear",command("arm_clear"));

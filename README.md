@@ -1,6 +1,12 @@
 # AprilTag 板卡定位与位置闭环
 
-板卡主程序位于 [apriltag-cpp/](apriltag-cpp/)。它通过 USB V4L2 相机识别 `tag36h11`，计算毫米位姿，并通过 Web UI、HTTP 和 SSE 输出坐标。Web UI 提供视频预览、相机设置、性能测试、系统日志、位置闭环、SO-ARM101 机械臂追踪和标定工作台。位置与速度闭环在板端计算，通过 MAVLink 与 PX4 通信。
+板卡主程序位于 [apriltag-cpp/](apriltag-cpp/)。它通过 USB V4L2 相机识别 `tag36h11`，计算毫米位姿，并通过 Web UI、HTTP 和 SSE 输出坐标。Web UI 提供视频预览、相机设置、性能测试、系统日志、SO-ARM101 机械臂追踪和标定工作台。
+
+## 2026-12-28 板卡 192.168.1.242
+
+[板卡归档](calibration/board-1.242/) 保存了运行配置、相机和机械臂标定、运行表、两套轨迹及 systemd 单元。当前目标为 Tag 0，黑框边长 40 mm。板卡界面为 [192.168.1.242:5001](http://192.168.1.242:5001/)。[回收](apriltag-cpp/RECOVERY.md)和[子机释放](apriltag-cpp/LAUNCH.md)分别保存「抓取到槽1」和「槽位1取机」。恢复路径和校验方法见[归档说明](calibration/README.md)。
+
+本次构建使用板端 CMake 配置，仅保留相机到停机坪的坐标转换，未编入 PX4 飞控闭环。仓库保留了历史版本的飞控源码、测试和文档。旧文档中的板卡地址和飞控接口适用于对应历史版本。
 
 ## 2026-12-24 板卡同步
 
@@ -10,7 +16,7 @@
 
 ## 2026-12-17 板卡版本
 
-当前 [Orange Pi Web UI](http://192.168.32.100:5001/) 使用 `apriltag-cpp.service`，工作目录为 `/opt/apriltag-cpp`，可执行文件为 `build-orangepi/apriltag-cpp`。标准安装脚本构建到 `build/apriltag-cpp`。机械臂标定服务 `aptag-arm-calibration.service` 按需启动。
+当时的 [Orange Pi Web UI](http://192.168.32.100:5001/) 使用 `apriltag-cpp.service`，工作目录为 `/opt/apriltag-cpp`，可执行文件为 `build-orangepi/apriltag-cpp`。标准安装脚本构建到 `build/apriltag-cpp`。机械臂标定服务 `aptag-arm-calibration.service` 按需启动。
 
 - [机械臂跟踪和抓取](apriltag-cpp/README.md#运行总览中的追踪) 支持跟踪偏移、低高度回原点、越界等待、手动或速度达标自动抓取，以及开爪回原点。抓取后锁定精确点，在「抓取后行为」中设置停留时间和返回姿态。
 - [底座单侧扩展](apriltag-cpp/README.md#底座单侧扩展) 另存新实例，保留历史样本，只补采新增 Yaw 切片。
@@ -51,7 +57,7 @@ sh scripts/build.sh
 | `GET /api/coordinates` | 最新坐标快照 |
 | `GET /api/coordinates/stream` | SSE 坐标流 |
 | `GET /api/detections/stream` | 含 Tag 角点和位姿的 SSE 检测流 |
-| `GET /api/control` | 位置闭环和飞控状态 |
+| `POST /api/arm/recovery` | 回收与子机释放控制 |
 | `GET /api/arm` | 机械臂追踪、工作空间和串口状态 |
 | `GET /api/arm/calibration` | 标定服务状态 |
 | `GET /video_feed` | MJPEG 预览 |

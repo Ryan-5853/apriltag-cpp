@@ -13,12 +13,11 @@
   <header class="masthead">
     <div>
       <h1>AprilTag 空间定位</h1>
-      <p>板卡视觉定位与位置闭环</p>
+      <p>板卡视觉定位与机械臂控制</p>
     </div>
     <div class="status-strip" aria-label="系统状态">
       <span class="badge" id="badge" data-tone="pending">相机连接中</span>
       <span class="badge" id="streamBadge" data-tone="pending">坐标连接中</span>
-      <span class="badge" id="controlBadge" data-tone="pending">闭环连接中</span>
       <span class="badge" id="activityBadge" data-tone="pending" hidden></span>
     </div>
   </header>
@@ -27,7 +26,7 @@
     <button id="tab-overview" type="button" role="tab" aria-controls="panel-overview" aria-selected="true">运行总览</button>
     <button id="tab-post-grasp" type="button" role="tab" aria-controls="panel-post-grasp" aria-selected="false" tabindex="-1">抓取后行为</button>
     <button id="tab-camera" type="button" role="tab" aria-controls="panel-camera" aria-selected="false" tabindex="-1">相机与检测</button>
-    <button id="tab-control" type="button" role="tab" aria-controls="panel-control" aria-selected="false" tabindex="-1">位置闭环</button>
+    <button id="tab-launch" type="button" role="tab" aria-controls="panel-launch" aria-selected="false" tabindex="-1">子机释放</button>
     <button id="tab-diagnostics" type="button" role="tab" aria-controls="panel-diagnostics" aria-selected="false" tabindex="-1">诊断与日志</button>
     <button id="tab-arm-calibration" type="button" role="tab" aria-controls="panel-arm-calibration" aria-selected="false" tabindex="-1">机械臂标定</button>
   </nav>
@@ -95,6 +94,7 @@
       <h3>4　轨迹编辑器</h3>
       <p class="hint">抓取后保持夹紧，只有释放事件会张开夹爪。独立等待不会移动关节或改变夹爪状态。</p>
       <div class="arm-import"><label>轨迹名称<input id="rcTitle" maxlength="24" placeholder="输入新名称可另存"></label><button id="rcSave">保存轨迹</button><button id="rcUndo" class="secondary" disabled>撤销</button><button id="rcClear" class="secondary">新建草稿</button></div>
+      <p class="hint">每步最大速度为 100–2400 ticks/s，加速度为舵机参数 1–254。关节默认 300 / 10，夹爪默认 2400 / 254。调慢后请留足停留时间，尤其是夹紧和张开步骤。</p>
       <p class="hint">编辑不会驱动机械臂。单步 ticks 只改当前步骤，恢复原值可重新跟随姿态库。等待从指令下发后计时。</p>
       <div class="arm-import"><label>新姿态<select id="rcEditorPoint"></select></label><label>版本<select id="rcVersion"><option value="empty">空载</option><option value="loaded">带载补偿</option></select></label><label>插入位置<select id="rcInsert"><option value="end">末尾</option></select></label></div>
       <div class="arm-import"><button id="rcAdd">＋ 姿态</button><button id="rcAddRelease" class="secondary">＋ 释放夹爪</button><button id="rcAddClamp" class="secondary">＋ 夹紧夹爪</button><label>等待 / ms<input type="number" id="rcDelay" value="500" min="1" max="60000"></label><button id="rcAddWait" class="secondary">＋ 等待</button></div>
@@ -118,6 +118,9 @@
       #rcRows summary{cursor:pointer;color:var(--muted);font-size:13px;overflow-wrap:anywhere}
       #rcRows .ticks{display:grid;grid-template-columns:repeat(auto-fit,minmax(80px,1fr))}
       #rcRows .ticks input{width:100%;min-width:0}
+      #rcRows .step-motion{align-items:center;gap:14px;flex-wrap:wrap}
+      #rcRows .step-motion strong{font-size:13px;color:var(--muted)}
+      #rcRows .step-motion input{width:110px}
       #rcRows input:invalid{border-color:var(--error)}
       #rcRows .remove{color:var(--error)}
       #recovery select{max-width:100%}
@@ -144,6 +147,24 @@
       <p class="hint">返回后不再跟随 Tag。再次跟踪请先停止发送，再开始跟踪。急停会跳过停留和自定义姿态，以最高速度开爪并水平回原点。</p>
       <p id="postFeedback" role="status"></p>
     </section>
+  </section>
+  <section class="workspace" id="panel-launch" role="tabpanel" aria-labelledby="tab-launch" hidden>
+    <section class="panel">
+      <h2>子机释放</h2>
+      <p>停止跟踪和机械臂标定，进入释放控制。每个槽位对应一条已保存的取机轨迹，不需要相机。</p>
+      <div class="arm-import"><button id="lfTeach">进入释放控制</button><button id="lfCancel" class="stop-action">停止下发</button><button id="lfStop">退出控制</button></div>
+      <p id="lfState" role="status"></p><p id="lfNote" role="alert"></p>
+      <div class="arm-import"><label>槽位<select id="lfSlot"></select></label><button disabled id="lfPickup">1　抓取</button>
+      <button disabled id="lfPositioned">2　确认机械臂就位</button><button disabled class="stop-action" id="lfFly">3　子机已就绪，立即开爪并收回</button></div>
+      <p id="lfRoute" class="hint"></p>
+      <p>目视确认夹持与位置后再通知子机。就位信号持续有效，直到放飞或停止。最后一步点击即执行，请先确认子机准备完毕、收回路径无障碍。</p>
+      <div class="arm-import"><label>固定收回点 · 空载<select id="lfPark"></select></label><button id="lfSetPark">保存收回点</button><strong id="lfSaved"></strong></div>
+      <p class="hint">开爪后五轴直接插补至收回点，无避障。停止下发保留最后目标，不会自动开爪或卸力。请备好硬件急停。</p>
+    </section>
+    <details class="panel"><summary><strong>释放示教与槽位轨迹</strong></summary>
+      <p>按名称保存轨迹作为槽位。可先张开夹爪，再到取机点、夹紧、停留、提起、到放飞点。夹紧后禁止插入开爪事件。试跑会实际执行动作。</p>
+      <div id="launchEditor"></div>
+    </details>
   </section>
   <section class="workspace" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
     <div class="metrics" aria-label="定位指标">
@@ -191,6 +212,7 @@
             <button id="armStart" type="button" disabled>开始跟踪</button>
             <button id="armStop" class="secondary" type="button" disabled>停止发送</button>
             <button id="armGrasp" type="button" aria-describedby="armGraspFeedback" disabled>手动抓取</button>
+            <button id="rcChildPowerOff" type="button" hidden disabled>子机断电</button>
             <button id="rcRecover" type="button" aria-describedby="rcRecoverInfo" hidden disabled>回收</button>
             <button id="armRelease" class="secondary" type="button" aria-describedby="armGraspFeedback" disabled>快速松开</button>
           </div>
@@ -289,7 +311,7 @@
             <summary>视觉姿态与安装约定</summary>
             <p class="hint">相机从下向上看飞机底部，假定光轴竖直向上。画面上为北、左为东、下为南、右为西，D 指向相机。“画面北”为人为参考，相机倾斜会引入测量偏差。</p>
             <p class="hint">机体 FRD：F 向机头、R 向右翼、D 向机腹。安装关系为 F=−(Tag X+Tag Y)/√2，R=(−Tag X+Tag Y)/√2，D=−Tag Z。黄色箭头由机头三维方向投影得到，青色 HOLD 十字为控制目标投影。欧拉角采用 Rz(Yaw)Ry(Pitch)Rx(Roll)。Roll 正为右翼下沉，Pitch 正为抬头。Yaw 以画面北为 0°、东为 +90°，范围 ±180°。俯仰 ±90° 时 Roll 和 Yaw 不唯一。</p>
-            <p class="hint">表格随坐标推送更新，视频使用画面对应的姿态。未标定时显示估算值。视觉航向模式使用此测量值，并通过 PX4 姿态遥测对齐局部 Yaw。</p>
+            <p class="hint">表格随坐标推送更新，视频使用画面对应的姿态。未标定时显示估算值。</p>
           </details>
         </section>
         <section class="panel">
@@ -379,68 +401,6 @@
     </form>
   </section>
 
-  <section class="workspace" id="panel-control" role="tabpanel" aria-labelledby="tab-control" hidden>
-    <section class="panel">
-      <div class="sectionhead"><h2>PX4 Offboard · 设定值流</h2></div>
-      <p id="landingState" class="control-state">正在读取闭环状态…</p>
-      <dl class="control-readings">
-        <div><dt>位置 / mm</dt><dd id="landingPosition">—</dd></div>
-        <div><dt>板端计算</dt><dd id="landingDynamics">—</dd></div>
-        <div><dt>姿态与推力输出</dt><dd id="landingOutput">—</dd></div>
-        <div><dt>串口与 PX4</dt><dd id="landingLink">—</dd></div>
-        <div><dt>航向对齐</dt><dd id="landingYaw">—</dd></div>
-      </dl>
-      <div class="actions">
-        <button id="controlStart" type="button" disabled>启用设定值流与自动捕获</button>
-        <button id="controlStop" type="button" class="secondary stop-action" disabled>停止设定值流</button>
-      </div>
-      <p id="controlFeedback" class="feedback" role="status"></p>
-      <details class="help"><summary>控制坐标、输出与失效行为</summary>
-        <p class="hint">控制参考系为固定右手 XYZ、Z 向上。相机中心预置以相机光心为原点，X 指向画面北，Y 指向画面右（西），Z 沿光轴向上。目标以实时参数为准。零重心偏移控制标签中心，固定在停机坪轴上的非零偏移仅适用于忽略姿态的近似。</p>
-        <p class="hint">板端运行位置环和速度环，通过 SET_ATTITUDE_TARGET 发送姿态四元数和归一化总推力；PX4 执行姿态和角速度内环。丢标或视觉质量不足时会保持上一组输出，飞机仍可能移动。越界、参考跳变、串口故障或必要遥测超时仍会停发。</p>
-      </details>
-    </section>
-    <details class="panel loop-tracking" id="loopTracking">
-  <summary>控制环跟踪曲线</summary>
-  <div class="trace-toolbar">
-    <label>数据来源<select id="traceSource"><option value="live">实时</option><option value="log">日志回放</option></select></label>
-    <label id="traceFileField" hidden>打开系统日志<input id="traceFile" type="file" accept=".jsonl,.ndjson,application/x-ndjson"></label>
-    <label>显示范围<select id="traceWindow"><option value="2">2 秒</option><option value="5">5 秒</option><option value="10">10 秒</option><option value="30" selected>30 秒</option><option value="60">60 秒</option><option value="120">120 秒</option><option value="0" hidden>完整日志</option></select></label>
-    <button id="tracePlayback" type="button" class="secondary">暂停实时</button>
-  </div>
-  <div class="trace-timeline" id="traceTimeline" hidden>
-    <label for="traceSeek">日志时间</label><input id="traceSeek" type="range" min="0" max="0" step="any" value="0" disabled>
-    <output id="traceTime" for="traceSeek">0.00 / 0.00 s</output>
-  </div>
-  <p id="traceStatus" class="hint" role="status"></p>
-  <div class="trace-mode">
-    <label><input id="traceMarkOffboard" type="checkbox" checked><span class="trace-mode-swatch"></span>标记 Offboard 区间</label>
-    <output id="traceFlightMode">飞行模式未知</output>
-  </div>
-  <details class="trace-picker" id="tracePicker">
-    <summary>选择绘制量 <span id="traceCount"></span></summary>
-    <div id="traceMetrics"></div>
-  </details>
-  <p id="traceAvailability" class="hint"></p>
-  <div class="trace-plots" id="tracePlots"></div>
-</details>
-    <form id="controlSettings" class="panel">
-      <div class="sectionhead"><h2>闭环参数</h2></div>
-      <fieldset data-config-fields disabled>
-        <legend class="sr-only">闭环参数</legend>
-        <div id="landingSettings"></div>
-      </fieldset>
-      <div class="save-bar">
-        <div><p id="controlFormMessage" class="feedback" role="status">正在读取闭环参数…</p>
-          <p class="hint">保存会启动或重连相机，并停止当前设定值流。</p></div>
-        <div class="actions">
-          <button type="button" class="secondary" data-discard disabled>撤销修改</button>
-          <button type="submit" disabled>保存闭环参数</button>
-        </div>
-      </div>
-    </form>
-  </section>
-
   <section class="workspace" id="panel-diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" hidden>
     <div class="diagnostic-grid">
       <section class="panel" aria-labelledby="systemLogTitle">
@@ -498,12 +458,10 @@
 </main>
 <script src="/static/workspace.js?v=1"></script>
 <script src="/static/system-log.js?v=3"></script>
-<script src="/static/loop-tracking.js?v=3"></script>
-<script src="/static/landing.js?v=workspace1"></script>
-<script src="/static/settings.js?v=roi1"></script>
-<script src="/static/app.js?v=localperf2"></script>
+<script src="/static/settings.js?v=launch1224"></script>
+<script src="/static/app.js?v=launch1224"></script>
 <script src="/static/performance.js?v=workspace1"></script>
-<script src="/static/arm.js?v=16"></script>
-<script src="/static/recovery.js?v=20261222i"></script><script src="/static/servo-health.js?v=2"></script><script src="/static/arm-calibration.js"></script>
+<script src="/static/arm.js?v=home1224"></script>
+<script src="/static/recovery.js?v=stepSpeed1"></script><script src="/static/servo-health.js?v=2"></script><script src="/static/arm-calibration.js"></script>
 </body>
 </html>

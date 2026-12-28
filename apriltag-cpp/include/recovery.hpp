@@ -9,6 +9,8 @@ struct Recovery {
     uint64_t due=0,hold=0,expiry=0;
     size_t index=0;
     std::optional<ArmPose> sentPose;
+    // Hold packets must preserve the most recent five-axis motion limits.
+    int holdSpeed=ManualSpeed,holdAcceleration=ManualAcceleration;
     static void require(bool ok,const std::string& why) {
         if(!ok) throw std::runtime_error(why);
     }
@@ -20,10 +22,55 @@ struct Recovery {
     }
     bool custom() const {return data.at("mode")!="home";}
     bool running() const {return index<queue.size();}
+    std::atomic<bool>* signal=nullptr;
+    std::string phase="idle",slot,cycle;
+    ArmPose park{};
     void cancel(std::string why) {
+        if(signal) signal->store(false);
+        phase="idle";slot.clear();cycle.clear();
         queue=json::array();index=0;due=hold=expiry=0;sentPose.reset();message=why;
     }
+    void complete(const std::string& msg) {
+        if(phase=="picking"){
+            queue=json::array();index=0;due=hold=expiry=0;sentPose.reset();
+            phase="waiting";message="轨迹已下发，请目视确认夹持和就位";
+        } else cancel(phase=="returning"?"收回指令已下发，请检查实际位置":msg);
+    }
+    void pickup(const std::string& name,const json& servos,Serial& bus) {
+        auto steps=resolve(data,data.at("paths").at(name),servos);
+        bool clamped=false,lift=false;
+        for(const auto& row:steps){
+            auto event=row.value("event","");
+            if(event=="release")require(!clamped,"夹紧后不能自动释放");
+            if(event=="clamp"){require(!clamped,"请只夹紧一次");clamped=true;}
+            if(clamped&&row.contains("q"))lift=true;
+        }
+        require(lift,"需要夹紧事件和后续放飞姿态");
+        require(data.contains("park"),"请先设置收回点");
+        park=valid(data.at("points").at(data.at("park").get<std::string>()).at("empty"),servos);
+        torque=bus.torqueStates();
+        for(int i=0;i<5;i++)require(torque.at(i)==1,"请先锁定五轴");
+        current(bus.goals(),servos);
+        cancel("开始取机");
+        slot=name;cycle=std::to_string(nowNs());phase="picking";queue=std::move(steps);
+    }
+    void confirmLaunch(const json& req,const std::function<void()>& open) {
+        require(!cycle.empty()&&req.at("cycle")==cycle,"本轮抓取已改变，请刷新");
+        if(req.at("op")=="positioned"){
+            require(phase=="waiting","请等待抓取轨迹完成");
+            phase="ready";message="已通知机械臂就位，等待人工确认子机就绪";
+            if(signal)signal->store(true);
+        }else{
+            require(phase=="ready","请先确认机械臂就位");
+            auto back=json::array({json{{"q",park},{"wait",0}}});
+            cancel("正在开爪");
+            try { open(); }
+            catch(...) {message="开爪状态不明，已停止，请检查夹爪";throw;}
+            phase="returning";queue=std::move(back);message="已下发开爪，正在收回";
+        }
+    }
     void reset() {
+        holdSpeed=ManualSpeed;holdAcceleration=ManualAcceleration;
         teaching=active=forwardBlocked=false;torque=actual=goal=nullptr;cancel("待机");
     }
     void load(std::filesystem::path p) {
@@ -58,6 +105,10 @@ struct Recovery {
         }
         return q;
     }
+    static void motionLimits(json& step,const json& row,bool jaw) {
+        step["speed"]=row.contains("speed")?number(row.at("speed"),100,MaxSpeed):(jaw?MaxSpeed:ManualSpeed);
+        step["acceleration"]=row.contains("acceleration")?number(row.at("acceleration"),1,MaxAcceleration):(jaw?MaxAcceleration:ManualAcceleration);
+    }
     static json resolve(const json& db,const json& list,const json& servos) {
         require(list.is_array()&&!list.empty()&&list.size()<=100,"轨迹需包含 1 至 100 个步骤");
         json out=json::array();
@@ -67,6 +118,8 @@ struct Recovery {
                 require((event=="release"||event=="clamp"||event=="wait")&&
                         !row.contains("point")&&!row.contains("ticks"),"无效的轨迹事件");
                 out.push_back({{"event",event},{"wait",number(row.at("wait"),0,60000)}});
+                if(event!="wait") motionLimits(out.back(),row,true);
+                else require(!row.contains("speed")&&!row.contains("acceleration"),"等待步骤不支持速度参数");
                 continue;
             }
             auto& point=db.at("points").at(row.at("point").get<std::string>());
@@ -74,6 +127,7 @@ struct Recovery {
             require(!loaded||point.contains("loaded"),"该点尚未采集带载补偿");
             out.push_back({{"q",valid(row.contains("ticks")?row.at("ticks"):point.at(loaded?"loaded":"empty"),servos)},
                            {"wait",number(row.at("wait"),0,60000)}});
+            motionLimits(out.back(),row,false);
         }
         return out;
     }
@@ -198,7 +252,9 @@ struct Recovery {
             require(!name.empty()&&name.size()<=72,"名称为空或过长");
             if(db.at("mode")=="auto"&&op=="deletePath")
                 require(name!=db.at("auto"),"请先切换自动轨迹再删除");
-            if(op=="empty"){
+            if(op=="park"){
+                valid(points.at(name).at("empty"),servos);db["park"]=name;
+            } else if(op=="empty"){
                 require(!points.contains(name),"姿态已存在，请另取名称");
                 points[name]={{"empty",actual}};
             } else if(op=="loaded"){
@@ -212,7 +268,7 @@ struct Recovery {
             else if(op=="deletePoint"){
                 for(auto& list:paths) for(auto& row:list)
                     require(!row.contains("point")||row.at("point")!=name,"请先移除轨迹中的引用");
-                points.erase(name);
+                require(db.value("park","")!=name,"请先更换收回点");points.erase(name);
             } else throw std::runtime_error("未知操作");
         }
         save(db);
@@ -223,21 +279,21 @@ struct Recovery {
         atomicWrite(path.string(),text);data=db;message="已保存";
     }
     template<class Bus>
-    void step(Bus& bus,const json& servos,uint64_t now,const std::function<void(bool)>& jawCommand={}) {
+    void step(Bus& bus,const json& servos,uint64_t now,const std::function<void(bool,int,int)>& jawCommand={}) {
         due=now+LevelPeriod;
         if(expiry&&now>=expiry){cancel("示教信号超时");return;}
         if(hold) {
             if(now<hold) {
                 if(!teaching&&sentPose&&!expiry)
-                    bus.trySend(levelGoals(*sentPose,*sentPose,ManualSpeed,ManualAcceleration,true));
+                    bus.trySend(levelGoals(*sentPose,*sentPose,holdSpeed,holdAcceleration,true));
                 return;
             }
             hold=0;
-            if(++index==queue.size()){cancel("指令已下发，停留结束");return;}
+            if(++index==queue.size()){complete("指令已下发，停留结束");return;}
         }
         if(queue.at(index).contains("event")){
             if(!teaching&&sentPose&&!expiry)
-                bus.trySend(levelGoals(*sentPose,*sentPose,ManualSpeed,ManualAcceleration,true));
+                bus.trySend(levelGoals(*sentPose,*sentPose,holdSpeed,holdAcceleration,true));
             if(queue[index].at("event")=="wait"){
                 const auto ms=queue[index].at("wait").get<int>();
                 finishStep(now,"等待 "+std::to_string(ms)+" ms");
@@ -245,7 +301,7 @@ struct Recovery {
             }
             require(bool(jawCommand),"夹爪控制不可用");
             const bool close=queue[index].at("event")=="clamp";
-            jawCommand(close);
+            jawCommand(close,queue[index].at("speed").get<int>(),queue[index].at("acceleration").get<int>());
             finishStep(std::max(now,nowNs()),close?"夹紧指令已下发":"释放指令已下发");
             return;
         }
@@ -256,11 +312,18 @@ struct Recovery {
         const int distance=poseDistance(from,target);
         message="下发 "+std::to_string(index+1)+" / "+std::to_string(queue.size());
         auto next=target;
-        if(distance>6) for(int i=0;i<5;++i)
-            next[i]=from[i]+int(std::lround((target[i]-from[i])*6./distance));
-        if(!bus.trySend(levelGoals(from,next,ManualSpeed,ManualAcceleration,!distance||(!teaching&&!expiry)))){
+        // Match tracking's waypoint cap. Shorten the period at high speed.
+        const int speed=queue[index].value("speed",ManualSpeed);
+        const int acceleration=queue[index].value("acceleration",ManualAcceleration);
+        const auto second=1000*Millisecond;
+        const int stride=std::clamp(int(speed*LevelPeriod/second),1,MaxWaypointStep);
+        if(distance>stride) for(int i=0;i<5;++i)
+            next[i]=from[i]+int(std::lround((target[i]-from[i])*double(stride)/distance));
+        if(!bus.trySend(levelGoals(from,next,speed,acceleration,!distance||(!teaching&&!expiry)))){
             message="串口忙，等待下发";return;
         }
+        due=now+(uint64_t(stride)*second+speed-1)/speed;
+        holdSpeed=speed;holdAcceleration=acceleration;
         sentPose=next;goal=next;
         if(next!=target)return;
         finishStep(now,"指令已下发");
@@ -271,6 +334,6 @@ struct Recovery {
         if(delay){
             hold=now+delay;
             message=queue[index].value("event","")=="wait"?sent:sent+"，按设定时间停留";
-        } else if(++index==queue.size()) cancel(sent);
+        } else if(++index==queue.size()) complete(sent);
     }
 };

@@ -15,6 +15,8 @@ struct Sample {
 struct Shared {
     uint64_t magic=0;
     pthread_mutex_t packet_mu;pthread_cond_t packet_cv;
+    std::atomic<bool> arm_ready{false};
+    std::atomic<bool> child_power_off{false};
     std::atomic<int> target_clients{0};
     char target[1024];
     size_t target_size=0;

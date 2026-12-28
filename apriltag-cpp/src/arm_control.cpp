@@ -1,6 +1,6 @@
 #include <map>
 #include "arm_control.hpp"
-#include "landing.hpp"
+#include "pad.hpp"
 #include <asm/ioctls.h>
 #include <asm/termbits.h>
 #include <cerrno>
@@ -297,16 +297,17 @@ public:
 
     void openImmediately(int ticks) {send(armGripperGoal(ticks,false));}
 
-    void moveGripper(int ticks,bool close,bool already_sent=false,bool independent=false) {
+    void moveGripper(int ticks,bool close,bool already_sent=false,bool independent=false,
+                     int speed=MaxSpeed,int acceleration=MaxAcceleration) {
         // Send the open target before any read. A stalled jaw may reject
         // reads or report a fault while still accepting a new goal.
-        if (!already_sent) writeServo(armGripperGoal(ticks,close));
+        if (!already_sent) writeServo(positionWrite(GripperId,ticks,speed,acceleration));
         if (!close||independent) {
             const auto state=readRegister(GripperId,Torque,8);
-            if (state[0]==0 && word(state,2)==ticks && state[1]==MaxAcceleration && word(state,6)==MaxSpeed)
+            if (state[0]==0 && word(state,2)==ticks && state[1]==acceleration && word(state,6)==speed)
                 writeServo(packet(GripperId,Write,{Torque,1}));
         }
-        verifyGoal(GripperId,ticks,MaxSpeed,MaxAcceleration);
+        verifyGoal(GripperId,ticks,speed,acceleration);
     }
 
     json jawState() {
@@ -586,11 +587,13 @@ struct ArmControl::Impl {
     uint64_t return_due=0;
     std::array<int,4> return_pose{};
     bool emergency=false,open_pending=false,open_sent=false;
-    bool manual=false,grabbing=false,closed=false,auto_blocked=false;
+    bool manual=false,closed=false,auto_blocked=false;
+    std::atomic<bool> grabbing{false};
     std::optional<HomeMotion> homing;
+    bool startup_home=false;
     std::unique_ptr<Serial> bus;
     uint64_t generation=0,revision=0,not_before=0,tx=0,busy=0;
-    Recovery recovery;
+    Recovery recovery,launch;
     json jaw=nullptr;
     Observation latest;
     json config;
@@ -619,6 +622,7 @@ struct ArmControl::Impl {
         target_id=config.at("target_tag_id").get<int>();
         if (std::filesystem::exists(table_path)) try {model=load(table_path);}
         catch (const std::exception& e) {import_error=e.what();}
+        launch.load(table_path.parent_path()/"arm-launch.json");
         recovery.load(table_path.parent_path()/"arm-recovery.json");
         thread=std::thread([this,cpu=cfg.control_cpu,bind=cfg.bind]{
             try {setupThread("apt-arm",cpu,bind,0);run();}
@@ -641,21 +645,21 @@ struct ArmControl::Impl {
         return std::make_shared<ArmLookup>(json::parse(readFile(path.string())));
     }
 
-    void sendJaw(Serial& port,bool close) {
+    void sendJaw(Serial& port,bool close,int speed=MaxSpeed,int acceleration=MaxAcceleration) {
         const auto q=close?model->gripperClose():model->gripperOpen();
         if(!q) throw std::runtime_error("工作流缺少夹爪位置");
         const auto& axis=model->servos().at(GripperId-1);
         if(*q<axis.at("min_ticks")||*q>axis.at("max_ticks"))
             throw std::runtime_error("夹爪目标超出 J6 硬限位");
         jaw=nullptr;
-        port.moveGripper(*q,close,false,true);
-        if(!recovery.teaching&&recovery.active) closed=close;
+        port.moveGripper(*q,close,false,true,speed,acceleration);
+        if(!launch.teaching&&!recovery.teaching&&recovery.active) closed=close;
         jaw=port.jawState();
     }
 
     void reset() {
         paused=false;
-        recovery.reset();jaw=nullptr;
+        recovery.reset();launch.reset();jaw=nullptr;
         ++generation;++lease;
         revision++;
         latest={};
@@ -665,7 +669,7 @@ struct ArmControl::Impl {
         emergency=open_pending=open_sent=false;
         manual=grabbing=closed=auto_blocked=false;
         gripper_error.clear();
-        homing.reset();
+        homing.reset();startup_home=false;
         level_command_pitch_deg.reset();
         level_parking=level_home_target_sent=false;
         result=json::object();
@@ -704,7 +708,7 @@ struct ArmControl::Impl {
                 level_command.reset();level_message.clear();
             }
             const bool retreat=emergency;
-            const auto current=(retreat||frozen.ticks)?Observation{}:latest;
+            const auto current=(startup_home||launch.teaching||retreat||frozen.ticks)?Observation{}:latest;
             consumed=revision;
             auto lookup=model;
             auto settings=config;
@@ -804,8 +808,36 @@ struct ArmControl::Impl {
                 const auto now=nowNs();
                 visible=visible&&current.published>=resume&&now-current.stamp<max_age;
                 if (emergency!=retreat) continue;
+                // A taught pose may not admit a level wrist. Send the tracking
+                // origin directly before enabling the level planner or grasp logic.
+                if (startup_home) {
+                    if (now<home_due) continue;
+                    const auto& axes=lookup->servos();
+                    const ArmPose target{(*home)[0],(*home)[1],(*home)[2],
+                        level->wrist((*home)[1],(*home)[2]),lookup->fixed()[0]};
+                    Recovery::valid(target,axes);
+                    const auto bounds=axes.at(3).at("calibrated_limits").get<std::array<int,2>>();
+                    Recovery::require(target[3]>=bounds[0]&&target[3]<=bounds[1],"水平原点超出腕部标定范围");
+                    const auto actual=Recovery::current(bus->homePositions(),axes);
+                    for(int i=0;i<5;++i)bus->prepareAxis(i+1,axes.at(i));
+                    const int speed=settings.at("speed"),acc=settings.at("acceleration");
+                    if(!bus->trySend(levelGoals(actual,target,speed,acc,true))){
+                        ++busy;home_due=now+LevelPeriod;continue;
+                    }
+                    ++tx;applied=std::array<int,4>{target[0],target[1],target[2],target[3]};
+                    ready_to_write_ms.reset();frame_to_write_ms.reset();
+                    // Track from the commanded pose without polling for arrival.
+                    level_command=target;
+                    level_sent=true;yaw=target[0];seed.reset();
+                    level_command_pitch_deg=0;
+                    startup_home=false;home_due=0;
+                    latest={};not_before=nowNs();level_due=not_before+max_age;
+                    result={{"message","已下发五轴原点，等待新目标"}};
+                    continue;
+                }
                 // One read per cycle. On a fault suspend motion and timers. Never
                 // enable torque here or resume a displaced arm from stale goals.
+                auto& recovery=launch.teaching?launch:this->recovery;
                 if(drive&&verified&&level_sent&&level_command&&!recovery.teaching) {
                     if(paused && now<probeDue) {level_due=probeDue;continue;}
                     if(paused && now-pausedAt>2000*Millisecond)
@@ -847,10 +879,14 @@ struct ArmControl::Impl {
                         try {
                             if(repeat) recovery.sentPose=level_command;
                             if(recovery.running()) {
-                                recovery.step(*bus,lookup->servos(),now,[&](bool close){sendJaw(*bus,close);});
+                                recovery.step(*bus,lookup->servos(),now,[&](bool close,int speed,int acceleration){
+                                    sendJaw(*bus,close,speed,acceleration);
+                                });
                                 if(!recovery.teaching&&recovery.goal.is_array()) level_command=recovery.goal.get<ArmPose>();
-                            } else bus->trySend(levelGoals(*level_command,*level_command,ManualSpeed,ManualAcceleration,true));
-                            if(repeat) recovery.due=now+LevelPeriod;
+                            } else {
+                                bus->trySend(levelGoals(*level_command,*level_command,recovery.holdSpeed,recovery.holdAcceleration,true));
+                            }
+                            if(repeat&&!recovery.running()) recovery.due=now+LevelPeriod;
                         }
                         catch(const std::exception& e){recovery.forwardBlocked=true;recovery.cancel(e.what());}
                     }
@@ -1090,7 +1126,7 @@ struct ArmControl::Impl {
             } catch (const std::exception& e) {
                 if (!lock.owns_lock()) lock.lock();
                 if (state==generation) {
-                    enabled=verified=paused=false;recovery.reset();bus.reset();serial_error=e.what();
+                    grabbing=false;enabled=verified=paused=false;startup_home=false;homing.reset();recovery.reset();launch.reset();bus.reset();serial_error=e.what();
                     std::fprintf(stderr,"arm stopped: %s\n",e.what());
                     ++generation;++lease;
                 }
@@ -1146,11 +1182,25 @@ void ArmControl::submit(const Result& r,uint64_t published) {
     d.changed.notify_one();
 }
 
-json ArmControl::recovery(const json& req) {
+bool ArmControl::launchActive() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->launch.teaching;
+}
+
+bool ArmControl::grabbing() const { return impl_->grabbing.load(); }
+
+json ArmControl::recovery(const json& req,std::atomic<bool>* ready) {
     auto& d=*impl_;
     std::lock_guard<std::mutex> lock(d.mutex);
-    auto& r=d.recovery;
+    const bool launch=req.value("launch",false);
+    auto& r=launch?d.launch:d.recovery;
     const auto op=req.at("op").get<std::string>();
+    if(op!="status"&&d.enabled&&launch!=d.launch.teaching)
+        throw std::runtime_error("其他模块正在控制机械臂，请先停止");
+    if(!launch&&op=="park")throw std::runtime_error("仅子机释放可设置收回点");
+    if(launch&&(op=="mode"||op=="forward"||op=="recover"))throw std::runtime_error("无效操作");
+    if(launch&&r.phase!="idle"&&op!="status"&&op!="cancel"&&op!="positioned"&&op!="fly")
+        throw std::runtime_error("放飞流程进行中，请先停止下发");
     if(op=="protectionSnapshot"||op=="writeProtection") {
         if(d.enabled||d.quit||d.bus||r.teaching||!d.model)
             throw std::runtime_error("请停止追踪和示教，等待串口释放并确认工作流已导入");
@@ -1162,10 +1212,17 @@ json ArmControl::recovery(const json& req) {
     if(op=="teach"){
         if(d.enabled||d.quit||!d.model||!availablePort(d.config.at("serial_device"),d.mavlink))
             throw std::runtime_error("请停止跟踪，确认工作流和串口");
-        d.reset();d.serial_error.clear();r.teaching=true;d.enabled=true;
+        d.reset();if(launch)r.signal=ready;d.serial_error.clear();r.teaching=true;d.enabled=true;
     } else if(op!="status"){
         if(!d.model) throw std::runtime_error("请先导入工作流");
-        if(op=="jaw"||op=="jawRead"){
+        if(launch&&(op=="pickup"||op=="positioned"||op=="fly")){
+            Recovery::require(r.teaching&&r.active&&d.verified&&d.bus&&!d.paused&&!d.emergency&&!r.running(),"请先进入释放控制并等待就绪");
+            Recovery::require(r.data.at("key")==d.model->workspace().at("key"),"工作流已变更");
+            if(op=="pickup"){
+                Recovery::require(d.model->gripperOpen()&&d.model->gripperClose(),"缺少夹爪配置");
+                r.pickup(req.at("name").get<std::string>(),d.model->servos(),*d.bus);
+            }else r.confirmLaunch(req,[&]{d.sendJaw(*d.bus,false);});
+        }else if(op=="jaw"||op=="jawRead"){
             if(d.quit||d.emergency||(d.enabled&&!r.teaching))
                 throw std::runtime_error("跟踪或回程正在控制夹爪，请先停止跟踪");
             std::unique_ptr<Serial> idle;
@@ -1192,7 +1249,7 @@ json ArmControl::recovery(const json& req) {
         }
         ++d.revision;d.changed.notify_one();
     }
-    return {{"library",r.data},{"semi_path",r.semiPath()},
+    return {{"phase",r.phase},{"cycle",r.cycle},{"slot",r.slot},{"launch_active",d.launch.teaching},{"library",r.data},{"semi_path",r.semiPath()},
             {"can_recover",d.enabled&&d.verified&&!d.paused&&r.active&&!r.teaching&&!r.running()&&!r.forwardBlocked&&!d.emergency&&r.data.at("mode")=="semi"&&!r.semiPath().empty()},
             {"teaching",r.teaching},{"ready",d.verified&&r.active},
             {"enabled",d.enabled},{"running",r.running()},{"actual",r.actual},{"goal",r.goal},{"torque",r.torque},{"jaw",d.jaw},{"limits",d.model?d.model->servos():json(nullptr)},
@@ -1204,13 +1261,14 @@ void ArmControl::enable(bool value) {
     std::lock_guard<std::mutex> lock(d.mutex);
     if (value&&(!d.model||!d.calibrated||d.quit)) throw std::runtime_error("请导入工作流并启动已标定相机");
     if (value&&!availablePort(d.config.at("serial_device"),d.mavlink)) throw std::runtime_error("所选机械臂串口不可用");
-    if (value&&d.recovery.teaching) throw std::runtime_error("请先退出示教");
+    if (value&&(d.launch.teaching||d.recovery.teaching)) throw std::runtime_error("请先退出示教");
     if (d.enabled==value) return;
     if(value) d.recovery.check(d.model->workspace().at("key"));
     if (value&&d.model->levelModel()) d.return_pose=d.model->returnPose(d.config);
     d.enabled=value;
     d.serial_error.clear();
     d.reset();
+    d.startup_home=value&&d.model->levelModel().has_value();
 }
 
 void ArmControl::checkReturn(const json& config) const {
@@ -1226,7 +1284,8 @@ void ArmControl::emergencyHome() {
     std::lock_guard<std::mutex> lock(d.mutex);
     if (!d.enabled||!d.model||!d.model->levelModel()||!d.model->homeTicks())
         throw std::runtime_error("请在水平跟踪启用时使用急停回程");
-    if(d.recovery.teaching) throw std::runtime_error("示教时请使用停止动作");
+    if(d.launch.teaching||d.recovery.teaching) throw std::runtime_error("示教时请使用停止动作");
+    d.startup_home=false;d.homing.reset();
     d.recovery.reset();
     d.frozen={};d.return_due=0;
     d.emergency=d.auto_blocked=d.gripper_commanded=true;
@@ -1254,7 +1313,7 @@ int ArmControl::moveGripper(bool close) {
     const auto target=d.model?(close?d.model->gripperClose():d.model->gripperOpen()):std::nullopt;
     if (!target) throw std::runtime_error(close?"请导入包含夹爪零位的工作流":"请导入包含夹爪松开位置的工作流");
     if (!d.enabled||!d.verified||!d.bus) throw std::runtime_error("请先启动追踪并等待串口核对完成");
-    if(d.recovery.teaching) throw std::runtime_error("请使用示教夹爪按钮");
+    if(d.launch.teaching||d.recovery.teaching) throw std::runtime_error("请使用示教夹爪按钮");
     if (close) {
         if(d.paused) throw std::runtime_error("保护暂停中");
         const auto stamp=d.result.value("frame_stamp_ns",uint64_t(0));
@@ -1349,9 +1408,10 @@ json ArmControl::status() const {
         result["xy_ok"]=fresh_yaw&&d.xyGate(d.latest,d.config,&result);
         result["yaw_ok"]=fresh_yaw&&yawGate(d.latest,*d.model,d.config,&result);
         result["emergency"]=d.emergency;
-        result["grabbing"]=d.grabbing;
+        result["grabbing"]=d.grabbing.load();
         result["close_confirmed"]=d.closed;
-        result["auto_armed"]=d.enabled&&!d.recovery.teaching&&!d.auto_blocked&&d.config.at("auto_grasp").get<int>()!=0;
+        result["startup_home"]=d.startup_home;
+        result["auto_armed"]=d.enabled&&!d.startup_home&&!d.launch.teaching&&!d.recovery.teaching&&!d.auto_blocked&&d.config.at("auto_grasp").get<int>()!=0;
         result["enabled"]=d.enabled;
         result["motion_paused"]=d.paused;
         result["serial_verified"]=d.verified;
@@ -1362,9 +1422,9 @@ json ArmControl::status() const {
         result["home_target_sent"]=d.level_home_target_sent;
         result["home_reached"]=d.homing&&d.homing->reached;
         result["home_actual_ticks"]=d.homing?json(d.homing->actual):json(nullptr);
-        const bool gripper_online=d.enabled&&!d.recovery.teaching&&d.verified&&d.model;
+        const bool gripper_online=d.enabled&&!d.launch.teaching&&!d.recovery.teaching&&d.verified&&d.model;
         result["gripper_error"]=d.gripper_error;
-        result["gripper_ready"]=gripper_online&&!d.frozen.ticks&&!d.emergency&&d.gripper_error.empty()&&d.model->gripperClose().has_value();
+        result["gripper_ready"]=gripper_online&&!d.startup_home&&!d.frozen.ticks&&!d.emergency&&d.gripper_error.empty()&&d.model->gripperClose().has_value();
         result["gripper_release_ready"]=gripper_online&&d.model->gripperOpen().has_value();
         result["serial_error"]=d.serial_error;
         result["import_error"]=d.import_error;
@@ -1388,8 +1448,4 @@ json ArmControl::status() const {
 json ArmControl::slice(int index) const {
     const auto& d=*impl_;
     std::shared_ptr<const ArmLookup> model;
-    {std::lock_guard<std::mutex> lock(d.mutex);model=d.model;}
-    if (!model) throw std::runtime_error("请先导入工作流");
-    return model->slice(index);
-}
-}
+    {std::lock_guard<std::mutex> lock(d.mutex);model

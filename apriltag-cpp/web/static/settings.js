@@ -1,7 +1,6 @@
 const configuration = (() => {
   let loaded = false, locked = false, pending = false;
   const camera = document.getElementById('settings');
-  const control = document.getElementById('controlSettings');
   const numbers = [
     'camera_index', 'width', 'height', 'fps', 'fx', 'fy', 'cx', 'cy',
     'quad_decimate', 'detector_threads', 'detection_workers', 'detection_timeout_ms',
@@ -35,7 +34,6 @@ const configuration = (() => {
 
   const editors = [
     {form:camera, message:'formMessage', fill:fillCamera, read:readCamera},
-    {form:control, message:'controlFormMessage', fill:config => fillLanding(config.landing), read:readLanding, key:'landing'}
   ];
 
   function fields(form) {

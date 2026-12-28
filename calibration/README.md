@@ -1,5 +1,21 @@
 # 相机与机械臂标定归档
 
+## 2026-12-28 板卡 192.168.1.242
+
+[board-1.242/](board-1.242/) 对应板端 `/opt/apriltag-cpp` 和本次提交的 [C++ 工程](../apriltag-cpp/)。相机为 1280×1024，Tag 0 黑框边长 40 mm，检测超时 500 ms。工作台保存了 125 个静态点、3196 个自动采样点、52 个补点和 25 个 Yaw 样本。
+
+| 归档内容 | 恢复位置或用途 |
+| --- | --- |
+| [config.json](board-1.242/config.json)、[arm-runtime.json](board-1.242/arm-runtime.json) | 主配置和运行查表数据，放入 `/opt/apriltag-cpp/` |
+| [arm-recovery.json](board-1.242/arm-recovery.json)、[arm-launch.json](board-1.242/arm-launch.json) | 与主配置放在同一目录。回收「抓取到槽1」和释放「槽位1取机」各 9 步，共用 5 个示教点。两份文件均保留自己的点位和带载补偿 |
+| [arm-state/](board-1.242/arm-state/) | 完整标定状态、动捕设置和隐藏的 `.workflows/`，恢复到 `/var/lib/aptag-arm-calibration/`，保留状态目录的属主和权限 |
+| [camera.json](board-1.242/camera.json)、[arm-settings.json](board-1.242/arm-settings.json) | 从主配置提取的相机标定和机械臂参数，供单独导入或对照 |
+| 三个 `.service` 文件 | 主程序、标定服务及 CPU 性能设置的现场副本。主程序使用 `build-orangepi/apriltag-cpp`，标准脚本输出到 `build/apriltag-cpp` |
+
+恢复前先备份目标板数据并停止标定和主服务。将同一快照的主配置、运行表、两份轨迹及工作台数据配套恢复。自动抓取已配置，启用前核对机械臂、串口、相机安装和各段净空。释放库的固定收回点为「停机坪上方水平」。
+
+在这次提交的仓库根目录执行 `sha256sum -c calibration/board-1.242/SHA256SUMS`，可核对本次板端源码和归档。源码统一为 LF 并清理了新增的文件末尾空行。运行配置、标定、轨迹和服务单元保留板端原始字节。
+
 ## 2026-12-24 板卡同步
 
 板端源码来自 `/opt/apriltag-cpp`。[板卡归档](board-32.100/) 包含实际使用的两个 systemd 单元、config.json、arm-settings.json 和 arm-recovery.json。运行表、相机内参和标定状态与 12 月 17 日归档一致。

@@ -1,5 +1,5 @@
 #include "common.hpp"
-#include "landing.hpp"
+#include "pad.hpp"
 #include "arm_control.hpp"
 #include <cerrno>
 #include <cmath>
@@ -45,23 +45,19 @@ Config::Config(json in){
        {"roi_margin_scale",1.0},{"background_discovery",false},{"discovery_cpu",1},{"discovery_worker_cpus",json::array()},
        {"exposure_mode","manual"},{"exposure_ms",1.0},{"exposure_dynamic_framerate","off"},
        {"detection_workers",2},{"detection_timeout_ms",30.0},{"preview_overlay_timeout_ms",100.0}};
-    j["landing"]=landingDefaults();
+    j["landing"]={{"extrinsics_confirmed",false},{"camera_rpy_deg",{0.,0.,0.}},{"camera_origin_pad_mm",{0.,0.,0.}},
+                  {"target_pad_mm",{0.,0.,300.}},{"serial_device","/dev/ttyS3"}};
     j["arm"]=armDefaults();
     if(!in.is_object())throw std::runtime_error("Configuration must be an object");
     for(auto it=in.begin();it!=in.end();++it)if(!j.contains(it.key()))throw std::runtime_error("Unknown configuration key: "+it.key());
     j.merge_patch(in);
-    // Migration from the earlier velocity-output prototype: do not carry its
-    // estimator acknowledgement into the new attitude/thrust confirmations.
-    if(j.at("landing").is_object()){
-        auto& landing=j["landing"];
-        landing.erase("velocity_estimate_confirmed");
-        const auto saved=in.value("landing",json::object());
-        if(!saved.contains("capture_max_speed_xy_m_s")&&landing.contains("max_speed_xy_m_s"))
-            landing["capture_max_speed_xy_m_s"]=landing.at("max_speed_xy_m_s");
-        if(!saved.contains("capture_max_speed_z_m_s")&&landing.contains("max_speed_z_m_s"))
-            landing["capture_max_speed_z_m_s"]=landing.at("max_speed_z_m_s");
-    }
-    validateLanding(j.at("landing"));
+    // Keep the existing pad geometry and reserved port, discard legacy controller gains.
+    auto& pad=j.at("landing");
+    pad={{"camera_rpy_deg",pad.at("camera_rpy_deg").get<V3>()},
+         {"camera_origin_pad_mm",pad.at("camera_origin_pad_mm").get<V3>()},
+         {"target_pad_mm",pad.at("target_pad_mm").get<V3>()},
+         {"extrinsics_confirmed",pad.at("extrinsics_confirmed").get<bool>()},
+         {"serial_device",pad.at("serial_device").get<std::string>()}};
     validateArm(j.at("arm"));
     camera=integer(j,"camera_index",0,63);width=integer(j,"width",160,3840);height=integer(j,"height",120,2160);
     fps=integer(j,"fps",1,400);threads=integer(j,"detector_threads",1,8);jpeg=integer(j,"jpeg_quality",40,95);
@@ -237,19 +233,6 @@ void drawOverlay(cv::Mat& img,const Result& r,const Config& cfg){
     double sx=double(img.cols)/cfg.width,sy=double(img.rows)/cfg.height;
     cv::Matx33d k(cfg.calibrated?cfg.fx*sx:img.cols,0,cfg.calibrated?cfg.cx*sx:img.cols/2.,0,cfg.calibrated?cfg.fy*sy:img.cols,cfg.calibrated?cfg.cy*sy:img.rows/2.,0,0,1);
     cv::Mat dist(1,5,CV_64F,const_cast<double*>(cfg.distortion.data()));
-    const auto& hold=cfg.j.at("landing");
-    const auto origin=cameraToPad(hold,{0,0,0});auto target=hold.at("target_pad_mm").get<V3>(),offset=hold.at("cg_offset_pad_mm").get<V3>();
-    cv::Vec3d camera_target{};
-    for(int axis=0;axis<3;++axis){V3 unit{};unit[axis]=1;auto basis=cameraToPad(hold,unit);for(int k=0;k<3;++k)camera_target[axis]+=(basis[k]-origin[k])*(target[k]-offset[k]-origin[k]);}
-    if(camera_target[2]>0){
-        std::vector<cv::Point3d> point{{camera_target[0],camera_target[1],camera_target[2]}};std::vector<cv::Point2d> pixel;
-        cv::projectPoints(point,cv::Vec3d(),cv::Vec3d(),k,dist,pixel);
-        if(pixel[0].x>=0&&pixel[0].x<img.cols&&pixel[0].y>=0&&pixel[0].y<img.rows){
-            cv::drawMarker(img,pixel[0],{255,255,0},cv::MARKER_CROSS,24,2,cv::LINE_AA);
-            char label[64];std::snprintf(label,sizeof(label),"HOLD Z %.0fmm",camera_target[2]);
-            cv::putText(img,label,pixel[0]+cv::Point2d(16,20),cv::FONT_HERSHEY_SIMPLEX,.5,{255,255,0},1,cv::LINE_AA);
-        }
-    }
     cv::putText(img,"VIEW NED: N=UP E=LEFT D=TOWARDS CAMERA",{8,18},cv::FONT_HERSHEY_SIMPLEX,.43,{255,255,255},1,cv::LINE_AA);
     for(size_t i=0;i<r.count;++i){const auto& t=r.tags[i];std::vector<cv::Point> points;for(auto p:t.corners)points.emplace_back(cvRound(p.x),cvRound(p.y));cv::polylines(img,points,true,{104,230,103},2);
         cv::putText(img,"ID "+std::to_string(t.id),t.center,cv::FONT_HERSHEY_SIMPLEX,.6,{104,230,103},2);

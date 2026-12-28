@@ -1,10 +1,31 @@
-(() => {
-  const el = key => document.getElementById('rc'+key);
+// Share editor controls, keeping draft, polling and point libraries separate.
+function setupTrajectoryEditor(launch) {
+  const prefix=launch?'lf':'rc';
+  let cycle='';
+  if(launch){
+    const editor=document.getElementById('launchEditor');
+    const source=document.getElementById('recovery');
+    for(let n=source.querySelector('#rcTeach').parentElement.nextElementSibling;n;n=n.nextElementSibling){
+      if(n.tagName==='P'&&n.textContent.includes('半自动'))continue;
+      const copy=n.cloneNode(true);
+      for(const item of [copy,...copy.querySelectorAll('[id]')])if(item.id)item.id=item.id.replace(/^rc/,'lf');
+      if(copy.tagName==='STYLE')copy.textContent=copy.textContent.replaceAll('#rc','#lf').replaceAll('#recovery','#launchEditor');
+      editor.append(copy);
+    }
+    const tools=source.querySelector('#rcTeach').parentElement.cloneNode(true);
+    tools.firstElementChild.remove();
+    for(const b of tools.querySelectorAll('[id]'))b.id=b.id.replace(/^rc/,'lf');
+    editor.prepend(tools);
+  }
+  const el = key => document.getElementById(prefix+key);
   const point = () => el('Point').value, path = () => el('Path').value;
   let activePath='',db, rows=[], busy=false, serial=0;
   const note = msg => el('Note').textContent=msg;
   const eventName={wait:'等待',release:'释放夹爪',clamp:'夹紧夹爪'};
-  const fmt = row => (row.event?eventName[row.event]:row.point+' · '+(row.loaded?'带载':'空载')+(row.ticks?' · 自定义':''))+' · '+row.wait+' ms';
+  const motionDefaults = r => r.event ? {speed:2400,acceleration:254} : {speed:300,acceleration:10};
+  const motionText = r => r.event==='wait'||(r.speed===undefined&&r.acceleration===undefined)?'':
+    ' · '+(r.speed??motionDefaults(r).speed)+' ticks/s · 加速度 '+(r.acceleration??motionDefaults(r).acceleration);
+  const fmt = row => (row.event?eventName[row.event]:row.point+' · '+(row.loaded?'带载':'空载')+(row.ticks?' · 自定义':''))+' · '+row.wait+' ms'+motionText(row);
   function preview() {
     el('Preview').textContent=(db?.paths[path()]||[]).map(fmt).join(' → ');
     const p=db?.points[point()];
@@ -25,22 +46,51 @@
   function show(s) {
 
     const emergency=document.getElementById("armEmergency");
-    emergency.disabled=s.teaching;
-    emergency.textContent=s.teaching?"示教中 · 请用停止下发":"急停 · 开爪并回原点";
+    if(!launch){
+    emergency.disabled=s.teaching||s.launch_active;
+    emergency.textContent=emergency.disabled?"示教中 · 请用停止下发":"急停 · 开爪并回原点";
+    }
     limits=s.limits||[];
     if(JSON.stringify(db)!==JSON.stringify(s.library)) {
       db=s.library;
-      options('EditorPoint',db.points);options('Point',db.points);options('Path',db.paths);options('Auto',db.paths);
+      options('EditorPoint',db.points);options('Point',db.points);options('Path',db.paths);
+      if(launch){
+        options('Slot',db.paths);options('Park',db.points);
+        if(db.park)el('Park').value=db.park;
+      }else{
+      options('Auto',db.paths);
       el('Mode').value=db.mode;
       if(db.mode==='semi'&&s.semi_path)el('Auto').value=s.semi_path;
       else if(db.auto)el('Auto').value=db.auto;
+      }
       preview();draft();
     }
+    if(launch){
+      cycle=s.cycle;
+      const idle=s.phase==='idle', live=s.ready&&s.teaching;
+      const labels={idle:'待机',picking:'取机中',waiting:'等待目视确认',ready:'就位信号已发送',returning:'收回中'};
+      if(s.slot)el('Slot').value=s.slot;
+      el('Slot').disabled=!idle;
+      el('Saved').textContent='当前收回点 · '+(db.park||'未设置');
+      el('SetPark').disabled=!idle||!el('Park').value||s.running;
+      el('State').textContent=(s.slot?s.slot+' ｜ ':'')+(live?labels[s.phase]:s.enabled?'等待控制权或串口校验':'未进入控制')+' ｜ '+s.message;
+      el('Route').textContent=(db.paths[el('Slot').value]||[]).map(fmt).join(' → ');
+      el('Pickup').disabled=!live||!idle||s.running||!db.park||!el('Slot').value;
+      el('Positioned').disabled=!live||s.phase!=='waiting';
+      el('Fly').disabled=!live||s.phase!=='ready';
+      el('Cancel').disabled=el('Stop').disabled=!s.teaching;
+      document.getElementById('launchEditor').inert=!idle||s.running;
+    }else{
     const homeButton=el('Recover'),info=el('RecoverInfo');
     activePath=s.semi_path||'';
     homeButton.hidden=info.hidden=db.mode!=='semi';
     homeButton.style.display=homeButton.hidden?'none':'';
     homeButton.disabled=!s.can_recover;
+    const power=el('ChildPowerOff');
+    power.hidden=homeButton.hidden;
+    power.style.display=homeButton.style.display;
+    power.disabled=!s.can_recover||s.child_power_off;
+    power.textContent=s.child_power_off?'已允许子机断电':'子机断电';
     const detail=!s.semi_path?'请在抓取后行为中选择轨迹并保存模式':
       s.teaching?'示教中':!s.enabled?'等待开始跟踪':!s.ready?'等待抓取及停留结束':
       s.running?'回收中 · '+s.message:s.message;
@@ -48,6 +98,7 @@
     homeButton.textContent=s.running&&!s.teaching?'回收中…':'回收';
     el('State').textContent=({home:'默认',manual:'手动',semi:'半自动',auto:'全自动 · '+db.auto})[db.mode]+
       (s.teaching?' · 示教':s.enabled?' · 已启动':' · 未启动')+' ｜ '+s.message;
+    }
     for(let i=0;i<5;i++) {
       const q=s.actual?.[i];
       el('Q'+i).textContent='J'+(i+1)+'　实测 '+(q==null?'—':q+' ('+(q*360/4096).toFixed(2)+'°)')+'　目标 '+(s.goal?.[i]??'—');
@@ -57,25 +108,25 @@
       const warn=q!=null&&range&&(q<range[0]||q>range[1])?' 超硬限位 '+range.join('～'):'';
       return 'J'+(i+1)+' '+(q??'—')+' '+({1:'已上力',0:'已卸力'}[s.torque?.[i]]||'扭矩待读取')+warn;
     }).join(' ｜ ');
-    el('Stop').textContent=s.teaching?'停止示教':'停止跟踪';
+    if(!launch)el('Stop').textContent=s.teaching?'停止示教':'停止跟踪';
     const teach=s.ready&&s.teaching&&!s.running;
-    for(const b of document.querySelectorAll('#rcAxes button,#rcRelax,#rcLock,#rcRecenter,#rcRead,#rcEmpty,#rcLoaded,#rcLocate')) b.disabled=!teach;
-    el('Cancel').disabled=!s.enabled;
+    for(const b of document.querySelectorAll('#rcAxes button,#rcRelax,#rcLock,#rcRecenter,#rcRead,#rcEmpty,#rcLoaded,#rcLocate'.replaceAll('#rc','#'+prefix))) b.disabled=!teach;
+    if(!launch)el('Cancel').disabled=!s.enabled;
     if(!point()) el('Loaded').disabled=el('Locate').disabled=true;
     const relaxed=s.torque?.some(t=>t!==1);
     if(relaxed){
-      for(const b of document.querySelectorAll('#rcAxes button,#rcLoaded,#rcLocate,#rcRecenter')) b.disabled=true;
+      for(const b of document.querySelectorAll('#rcAxes button,#rcLoaded,#rcLocate,#rcRecenter'.replaceAll('#rc','#'+prefix))) b.disabled=true;
     }
     const playable=teach||s.ready&&!s.running&&db.mode==='semi';
     el('Go').disabled=!!relaxed||!playable;
     el('Run').disabled=!playable||!path()||!!relaxed&&db.paths[path()]?.some(r=>!r.event);
     el('Teach').disabled=s.enabled;
-    el('SaveMode').disabled=s.enabled&&!teach;
+    if(!launch)el('SaveMode').disabled=s.enabled&&!teach;
     const jawReady=!s.enabled||s.teaching&&s.ready;
     el('Close').disabled=el('Open').disabled=el('JawRead').disabled=!jawReady;
     el('JawState').textContent=!jawReady&&!s.jaw?(s.teaching?'等待串口就绪':'跟踪中，请先停止跟踪'):
       s.jaw?'上次实测 '+s.jaw.actual+' ｜ 目标 '+s.jaw.goal+' ｜ '+(s.jaw.torque===1?'已上力':'已卸力'):'待读取';
-    el('Stop').disabled=!s.enabled;
+    if(!launch)el('Stop').disabled=!s.enabled;
   }
   async function send(op,body={},warning='') {
     if(busy&&!['cancel','stop'].includes(op)||warning&&!confirm(warning)) return;
@@ -83,7 +134,7 @@
     busy=op!=='status';
     try {
       const r=await fetch('/api/arm/'+(op==='stop'?'stop':'recovery'),{
-        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op,...body})});
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op,launch,...body})});
       const s=await r.json();
       if(ticket!==serial) return;
       if(!r.ok||s.error) throw Error(s.error||'操作失败');
@@ -101,7 +152,8 @@
     } catch(e){
       if(ticket===serial){
         note(e.message);
-        if(op==='recover'||op==='status'){
+        if(launch){el('Pickup').disabled=el('Positioned').disabled=el('Fly').disabled=true;}else if(op==='recover'||op==='childPowerOff'||op==='status'){
+          el('ChildPowerOff').disabled=true;
           el('Recover').disabled=true;
           el('RecoverInfo').textContent=e.message;
         }
@@ -114,7 +166,7 @@
   }
   for(let i=0;i<5;i++) {
     const line=document.createElement('div');line.className='arm-import';
-    const q=document.createElement('span');q.id='rcQ'+i;q.style.flex='1';line.append(q);
+    const q=document.createElement('span');q.id=prefix+'Q'+i;q.style.flex='1';line.append(q);
     for(const sign of [-1,1]) button(line,sign<0?'−':'+',()=>send('jog',{axis:i+1,delta:sign*Number(el('Step').value)}));
     el('Axes').append(line);
   }
@@ -195,6 +247,15 @@
         });
       }
       if(!pause){
+        const defaults=motionDefaults(r);
+        const motion=node('div',li,'','arm-import step-motion');
+        node('strong',motion,'本步速度');
+        for(const [key,title,min,max] of [['speed','最大速度 / ticks/s',100,2400],['acceleration','加速度',1,254]]){
+          const input=numeric(motion,title,r[key]===undefined?defaults[key]:r[key],min,max,v=>r[key]=v);
+          input.dataset.motion=key;
+          input.title=title+'（'+min+'–'+max+'）';
+        }
+        action(motion,'恢复默认',modify(()=>{delete r.speed;delete r.acceleration;}));
         action(fields,'＋ 等待',modify(()=>{
           const ms=Number(el('Delay').value);
           rows.splice(i+1,0,{event:'wait',wait:Number.isInteger(ms)&&ms>0&&ms<=60000?ms:500});
@@ -234,6 +295,8 @@
     if(!rows.length)return fail('请先插入步骤');
     for(const [i,r] of rows.entries()){
       if(!Number.isInteger(r.wait)||r.wait<(r.event==='wait'?1:0)||r.wait>60000)return fail('第 '+(i+1)+' 步等待时间无效');
+      if(r.speed!==undefined&&(!Number.isInteger(r.speed)||r.speed<100||r.speed>2400))return fail('第 '+(i+1)+' 步最大速度须为 100–2400 的整数');
+      if(r.acceleration!==undefined&&(!Number.isInteger(r.acceleration)||r.acceleration<1||r.acceleration>254))return fail('第 '+(i+1)+' 步加速度须为 1–254 的整数');
       if(!r.event&&!db.points[r.point]?.[r.loaded?'loaded':'empty'])return fail('第 '+(i+1)+' 步需要重新选择姿态');
       if(r.ticks?.some((v,j)=>!Number.isInteger(v)||v<(limits[j]?.min_ticks??0)||v>(limits[j]?.max_ticks??4095)))return fail('第 '+(i+1)+' 步 ticks 超出舵机范围');
     }
@@ -252,7 +315,7 @@
       try{
         el('JawState').textContent=action+'中…';
         const resp=await fetch('/api/arm/recovery',{method:'POST',headers:{'Content-Type':'application/json'},
-          body:JSON.stringify(close===undefined?{op:'jawRead'}:{op:'jaw',close})});
+          body:JSON.stringify(close===undefined?{op:'jawRead',launch}:{op:'jaw',close,launch})});
         const s=await resp.json();
         if(!resp.ok||s.error)throw Error(s.error||'夹爪指令失败');
         if(epoch!==jawEpoch)return;
@@ -274,6 +337,11 @@
   const actions={
     Prev:()=>selectPoint(-1),Next:()=>selectPoint(1),Pending:()=>selectPoint(1,true),
     Locate:()=>send('goto',{row:{point:point(),loaded:false,wait:0}}),
+    ChildPowerOff:()=>{
+      if(busy||el('ChildPowerOff').disabled)return;
+      el('ChildPowerOff').disabled=true;
+      return send('childPowerOff');
+    },
     Recover:()=>{
       if(busy||el('Recover').disabled)return;
       el('Recover').disabled=true;
@@ -311,10 +379,20 @@
     Clear:()=>{snapshot();rows=[];el('Title').value='';dirty=false;draft();},
     Save:saveDraft,SaveBottom:saveDraft,UndoBottom:()=>actions.Undo()
   };
+  if(launch){
+    delete actions.ChildPowerOff;delete actions.Recover;delete actions.SaveMode;
+    actions.SetPark=()=>send('park',{name:el('Park').value});
+    actions.Pickup=()=>send('pickup',{name:el('Slot').value});
+    actions.Positioned=()=>send('positioned',{cycle});
+    actions.Fly=()=>send('fly',{cycle});
+    el('Slot').onchange=()=>{el('Route').textContent=(db.paths[el('Slot').value]||[]).map(fmt).join(' → ');};
+  }
   for(const [id,fn] of Object.entries(actions)) el(id).onclick=fn;
   el('Title').oninput=()=>{dirty=true;summary();};
   el('Point').onchange=()=>{el('EditorPoint').value=point();preview();};
   el('Path').onchange=preview;
-  setInterval(()=>{if(!document.hidden&&(!document.getElementById('panel-overview').hidden||!document.getElementById('panel-post-grasp').hidden||document.getElementById('armEmergency').disabled))send('status');},600);
+  setInterval(()=>{if(!document.hidden&&(launch?!document.getElementById('panel-launch').hidden:!document.getElementById('panel-overview').hidden||!document.getElementById('panel-post-grasp').hidden||document.getElementById('armEmergency').disabled))send('status');},600);
   send('status');
-})();
+}
+setupTrajectoryEditor(true);
+setupTrajectoryEditor(false);

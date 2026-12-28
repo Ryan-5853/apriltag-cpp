@@ -169,7 +169,7 @@
     if (data.close_confirmed) graspFeedback = '夹爪收紧指令已确认，实际抓取结果请现场确认';
     else if (!busy && graspFeedback.startsWith('夹爪收紧指令已确认')) graspFeedback = '';
     text('armHomeHint', !ws ? '导入包含关节原点的工作流后可自动收回。' :
-      data.level_available ? '跟踪、抓取和回程按关节同步速度调平。俯仰为指令角度。' :
+      data.level_available ? '开始跟踪会直接驱动五轴回原点，夹爪保持不变。请先确认路径无障碍，五轴到位后才跟踪。' :
       data.home_available ? '开始跟踪需导入包含水平标定的工作流。' :
       '当前工作流缺少关节原点。重新导入工作流后可自动收回。');
     text('armTag', vector(data.tag_xyz_mm));
@@ -261,7 +261,7 @@
       send('/clear', JSON.stringify({workflow_key: key}), '正在清除反向表');
     }
   });
-  byId('armStart').addEventListener('click', () => send('/start', '{}', '正在核对舵机配置'));
+  byId('armStart').addEventListener('click', () => send('/start', '{}', '正在核对舵机配置并准备回原点'));
   byId('armStop').addEventListener('click', () => send('/stop', '{}', '正在停止发送'));
   byId('armGrasp').addEventListener('click', () => send('/grasp', '{}', '正在收紧夹爪'));
   byId('armRelease').addEventListener('click', () => send('/release', '{}', '正在松开夹爪'));

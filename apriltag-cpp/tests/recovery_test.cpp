@@ -1,3 +1,4 @@
+#include <atomic>
 // Standalone test, no serial devices. g++ -std=c++17 -Iinclude tests/recovery_test.cpp -o recovery-test
 #include <nlohmann/json.hpp>
 #include <filesystem>
@@ -9,6 +10,7 @@
 using json=nlohmann::json;
 using ArmPose=std::array<int,5>;
 constexpr uint64_t Millisecond=1000000,LevelPeriod=20*Millisecond;
+constexpr int MaxSpeed=2400,MaxAcceleration=254,MaxWaypointStep=24;
 constexpr int HomeTolerance=12,ManualSpeed=300,ManualAcceleration=10;
 uint64_t nowNs(){return Millisecond;}
 std::string disk;
@@ -19,7 +21,10 @@ int poseDistance(ArmPose a,ArmPose b) {
     for(int i=0;i<5;i++) d=std::max(d,std::abs(a[i]-b[i]));
     return d;
 }
-ArmPose levelGoals(ArmPose,ArmPose b,int,int,bool){return b;}
+int wireSpeed,wireAcceleration;
+ArmPose levelGoals(ArmPose,ArmPose b,int speed,int acceleration,bool){
+    wireSpeed=speed;wireAcceleration=acceleration;return b;
+}
 struct Serial {
     ArmPose q{1500,1500,1500,1500,1500},actual=q;
     ArmPose goals(){return q;}
@@ -116,6 +121,39 @@ int main() {
     json a={{"point","p"},{"loaded",true},{"wait",100}};
     auto b=a;b["loaded"]=false;
     {
+        Recovery motion;Serial sim;
+        motion.data=r.data;
+        json fast={{"point","p"},{"loaded",false},{"ticks",{1524,1500,1500,1500,1500}},
+                   {"wait",40},{"speed",2400},{"acceleration",72}};
+        json slow=fast;slow["speed"]=100;slow["acceleration"]=1;slow["ticks"][0]=1528;
+        json jaw={{"event","release"},{"speed",900},{"acceleration",60},{"wait",0}};
+        auto save=[&](json rows){motion.command({{"op","path"},{"name","motion"},{"rows",rows}},"key",axes,false,nullptr);};
+        for(auto bad:{json{{"speed",99}},json{{"speed",2401}},json{{"speed",200.5}},
+                      json{{"acceleration",0}},json{{"acceleration",255}},json{{"acceleration",nullptr}}}){
+            for(auto row:{fast,jaw}){
+                row.update(bad);
+                try{save(json::array({row}));assert(false);}catch(const std::exception&){}
+            }
+        }
+        save(json::array({fast,jaw,slow}));
+        motion.data=json::parse(disk);
+        motion.command({{"op","mode"},{"name","motion"},{"mode","auto"}},"key",axes,false,nullptr);
+        motion.begin(axes);
+        motion.step(sim,axes,LevelPeriod);
+        assert(sim.q[0]==1524&&wireSpeed==2400&&wireAcceleration==72&&motion.due==30*Millisecond);
+        motion.step(sim,axes,motion.due);
+        assert(wireSpeed==2400&&wireAcceleration==72);
+        bool sent=false;
+        motion.step(sim,axes,3*LevelPeriod,[&](bool close,int speed,int acc){
+            assert(!close&&speed==900&&acc==60);sent=true;
+        });
+        assert(sent);
+        motion.step(sim,axes,4*LevelPeriod);
+        assert(sim.q[0]==1526&&wireSpeed==100&&wireAcceleration==1);
+        motion.step(sim,axes,5*LevelPeriod);
+        assert(sim.q[0]==1528);
+    }
+    {
         Recovery events;
         events.data=r.data;events.teaching=true;events.begin(axes);
         auto eventCmd=[&](json req){events.command(req,"key",axes,events.teaching,&bus);};
@@ -127,7 +165,7 @@ int main() {
         eventCmd({{"op","mode"},{"mode","auto"},{"name","mix"}});
         events.begin(axes);
         std::vector<bool> actions;
-        auto tick=[&](int n){events.step(bus,axes,n*LevelPeriod,[&](bool close){actions.push_back(close);});};
+        auto tick=[&](int n){events.step(bus,axes,n*LevelPeriod,[&](bool close,int speed,int acc){assert(speed==2400&&acc==254);actions.push_back(close);});};
         tick(1);assert(actions.empty()&&bus.q[1]==1500);
         tick(2);tick(3);tick(4);assert(actions.size()==1&&!actions.front());
         tick(5);tick(6);assert(actions.size()==2&&actions.back()&&!events.running());
@@ -199,5 +237,42 @@ int main() {
     r.step(bus,axes,LevelPeriod);assert(bus.q[0]==1506);
     r.step(bus,axes,300*Millisecond);assert(!r.running());
     send({{"op","cancel"}});reject({{"op","forward"},{"ticks",q}});
+    {
+        Recovery l;
+        std::atomic<bool> ready{false};
+        l.signal=&ready;l.teaching=true;l.begin(axes);
+        Serial servo;
+        const auto park=servo.q;
+        l.command({{"op","empty"},{"name","home"}},"key",axes,true,&servo);
+        l.command({{"op","park"},{"name","home"}},"key",axes,true,&servo);
+        auto target=park;target[0]+=30;
+        json clamp={{"event","clamp"},{"wait",20}};
+        json move={{"point","home"},{"loaded",false},{"ticks",target},{"wait",40}};
+        auto& path=l.data["paths"]["A"];
+        auto denied=[](auto fn){try{fn();assert(false);}catch(const std::exception&){}};
+        path=json::array({move});denied([&]{l.pickup("A",axes,servo);});
+        path=json::array({clamp,move,json{{"event","release"},{"wait",0}}});
+        denied([&]{l.pickup("A",axes,servo);});
+        path=json::array({clamp,move});
+        int opens=0,closes=0;
+        auto run=[&]{
+            for(int n=1;n<30&&l.running();n++)
+                l.step(servo,axes,n*LevelPeriod,[&](bool close,int,int){assert(close);++closes;});
+            assert(!l.running());
+        };
+        auto confirm=[&](std::string op){l.confirmLaunch({{"op",op},{"cycle",l.cycle}},[&]{++opens;});};
+        auto fly=[&]{confirm("fly");};
+        l.pickup("A",axes,servo);denied(fly);run();
+        assert(l.phase=="waiting"&&!ready&&closes==1&&servo.q==target);
+        denied(fly);confirm("positioned");assert(ready&&opens==0);
+        denied([&]{l.confirmLaunch({{"op","fly"},{"cycle","stale"}},[]{});});
+        fly();assert(!ready&&opens==1&&servo.q==target);denied(fly);run();
+        assert(servo.q==park&&l.phase=="idle");
+        l.pickup("A",axes,servo);run();confirm("positioned");l.cancel("stop");
+        denied(fly);assert(!ready&&opens==1);
+        l.pickup("A",axes,servo);run();confirm("positioned");
+        denied([&]{l.confirmLaunch({{"op","fly"},{"cycle",l.cycle}},[]{throw std::runtime_error("serial");});});
+        assert(!l.running()&&!ready&&servo.q==target);denied(fly);
+    }
     std::cout<<"recovery tests OK\n";
 }
