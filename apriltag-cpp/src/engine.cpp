@@ -9,6 +9,7 @@
 #include "preview_selection.hpp"
 #include <linux/videodev2.h>
 #include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/resource.h>
@@ -203,23 +204,48 @@ class Engine {
         // Linux nice is per-thread: optional preview yields CPU to HTTP/SSE.
         setpriority(PRIO_PROCESS,0,10);
         uint64_t sequence=0,result_sequence=0,last_frame=0;std::vector<uchar> jpeg;jpeg.reserve(1024*1024);
+        cv::Mat small,bgr;
+        using Clock=std::chrono::steady_clock;
+        const auto period=std::chrono::nanoseconds(1000000000LL/cfg_.preview_fps);
+        auto next=Clock::now()+period;
         while(!stop_){
-            std::this_thread::sleep_for(std::chrono::milliseconds(1000/cfg_.preview_fps));if(stop_||shared_.preview_clients<=0)continue;
+            std::this_thread::sleep_until(next);
+            next=Clock::now()+period;
+            const int viewers=shared_.preview_clients.load();
+            if(stop_||viewers<=0)continue;
+            // Only shrink the display copy when no full-size viewer is connected.
+            const bool demo=shared_.demo_preview_clients.load()==viewers;
             auto frame=preview_frames_.take(sequence,stop_);if(!frame)continue;
             uint64_t selected_at=nowNs();
             auto selection=selectPreview(frame,previews_.peek(result_sequence),last_frame,selected_at,cfg_.preview_overlay_timeout_ms);if(!selection.frame)continue;
-            uint64_t start=nowNs();cv::Mat image=selection.frame->gray.clone();if(selection.overlay)drawOverlay(image,*selection.overlay,cfg_);uint64_t drawn=nowNs();
+            const auto started=Clock::now();
+            uint64_t start=nowNs();
+            cv::Mat image=selection.frame->gray;
+            if(demo&&image.cols>800){
+                cv::resize(image,small,{800,std::max(1,cvRound(800.*image.rows/image.cols))},0,0,cv::INTER_LINEAR);
+                image=small;
+            }
+            if(selection.overlay){
+                cv::cvtColor(image,bgr,cv::COLOR_GRAY2BGR);
+                drawOverlay(bgr,*selection.overlay,cfg_);
+                image=bgr;
+            }
+            uint64_t drawn=nowNs();
             if(!cv::imencode(".jpg",image,jpeg,{cv::IMWRITE_JPEG_QUALITY,cfg_.jpeg}))throw std::runtime_error("JPEG encode failed");
             uint64_t done=nowNs();draw_ms_=(drawn-start)/1e6;encode_ms_=(done-drawn)/1e6;publishJpeg(shared_,jpeg);
             last_frame=selection.frame->meta.id;last_preview_frame_=last_frame;++preview_count_;if(selection.overlay)++preview_overlay_count_;
             if(selection.overlay){const auto& m=selection.overlay->meta;auto reference=m.monotonic&&m.driver_ns&&m.driver_ns<=m.dequeued_ns?m.driver_ns:m.dequeued_ns;preview_detection_age_ms_=(selected_at-reference)/1e6;preview_tag_count_=int(selection.overlay->count);}
             else{preview_detection_age_ms_=-1;preview_tag_count_=-1;}
             Sample s=sampleFor(selection.frame->meta);s.values[DrawMs]=draw_ms_;s.values[EncodeMs]=encode_ms_;s.values[PreviewAgeMs]=(done-selection.frame->meta.decoded_ns)/1e6;profiler_.record(PreviewStream,s,start);
+            // Charge encoding against the demo frame period, leaving CPU headroom
+            // under load. Never catch up by encoding old frames back-to-back.
+            const auto finished=Clock::now();
+            next=demo?std::max(started+period,finished+period/5):finished+period;
         }
     }
 public:
     Engine(Shared& shared,std::string path):shared_(shared),profiler_(shared),path_(std::move(path)),cfg_(json::parse(readFile(path_))),
-        arm_(std::make_unique<ArmControl>(cfg_,path_)),arm_config_(cfg_.j.at("arm")){offline("正在启动 C++ 检测引擎");}
+        arm_(std::make_unique<ArmControl>(cfg_,path_,&shared_.child_power_until)),arm_config_(cfg_.j.at("arm")){offline("正在启动 C++ 检测引擎");}
     ~Engine(){stop();}
     void start(){
         if(shared_.running)return;
@@ -314,21 +340,14 @@ public:
     json command(const json& req){
         std::string action=req.at("action");
         if(action=="arm_emergency"){
-            shared_.child_power_off=false;
+            shared_.child_power_until=0;
             arm_->emergencyHome();
             return arm_->status();
         }
         if(action=="arm_recovery"){
             const auto& body=req.at("body");
-            const bool confirm=body.at("op")=="childPowerOff";
-            auto state=arm_->recovery(confirm?json{{"op","status"}}:body,&shared_.arm_ready);
-            if(body.value("launch",false)&&body.at("op")=="teach")shared_.child_power_off=false;
-            if(confirm){
-                if(!state.at("can_recover").get<bool>())
-                    throw std::runtime_error("请在半自动等待回收时确认抓取");
-                shared_.child_power_off=true;
-            }
-            state["child_power_off"]=shared_.child_power_off.load();
+            auto state=arm_->recovery(body,&shared_.arm_ready);
+            state["child_power_off"]=shared_.child_power_until.load()>nowNs();
             return state;
         }
         if(action=="arm_status")return arm_->status();
@@ -346,7 +365,7 @@ public:
             const bool start=action=="arm_start";
             const bool new_cycle=start&&!arm_->status().at("enabled").get<bool>();
             arm_->enable(start);
-            if(!start||new_cycle)shared_.child_power_off=false;
+            if(!start||new_cycle)shared_.child_power_until=0;
             return arm_->status();
         }
         if(action=="arm_grasp"||action=="arm_release"){
@@ -381,11 +400,11 @@ public:
             merged.merge_patch(req.at("config"));Config next(merged);
             bool active=shared_.running;stop();cfg_=next;
             try{
-                arm_=std::make_unique<ArmControl>(cfg_,path_);arm_config_=cfg_.j.at("arm");
+                arm_=std::make_unique<ArmControl>(cfg_,path_,&shared_.child_power_until);arm_config_=cfg_.j.at("arm");
                 start();atomicWrite(path_,cfg_.j.dump(2)+"\n");
             }catch(const std::exception& e){
                 std::string detail=e.what();stop();cfg_=old;
-                arm_=std::make_unique<ArmControl>(cfg_,path_);arm_config_=cfg_.j.at("arm");
+                arm_=std::make_unique<ArmControl>(cfg_,path_,&shared_.child_power_until);arm_config_=cfg_.j.at("arm");
                 if(active)try{start();}catch(...){}
                 throw std::runtime_error("配置失败，已恢复原配置："+detail);
             }

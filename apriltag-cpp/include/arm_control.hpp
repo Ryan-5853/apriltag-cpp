@@ -67,7 +67,7 @@ class ArmControl {
     struct Impl;
     std::unique_ptr<Impl> impl_;
 public:
-    explicit ArmControl(const Config& config, const std::string& config_path);
+    explicit ArmControl(const Config& config, const std::string& config_path, std::atomic<uint64_t>* power_until=nullptr);
     ~ArmControl();
     json targetPacket(const Result& result, uint64_t now, uint64_t& expires) const;
     void submit(const Result& result, uint64_t published);

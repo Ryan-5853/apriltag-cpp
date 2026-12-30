@@ -1,5 +1,23 @@
 # 相机与机械臂标定归档
 
+## 2026-12-30 板卡 192.168.1.221
+
+[board-1.221/](board-1.221/) 保存了本次采集的文件。使用本次提交的 [apriltag-cpp/](../apriltag-cpp/) 源码和网页。在仓库根目录执行以下命令，核对工程和快照。
+
+```sh
+sha256sum -c calibration/board-1.221/SHA256SUMS
+```
+
+| 快照文件 | 板端位置或用途 |
+| --- | --- |
+| `config.json`、`arm-runtime.json`、`arm-gripper.json` | 位于 `/opt/apriltag-cpp/`，分别保存运行配置、反向查表和夹爪参数 |
+| `arm-recovery.json`、`arm-launch.json` | 同目录的回收及取机轨迹。各有 9 步，分别保存 5 和 6 个示教点 |
+| `arm-state/` | 对应 `/var/lib/aptag-arm-calibration/`，包括动捕设置、各项标定与隐藏目录 `.workflows/`。空实例目录由 `.gitkeep` 占位 |
+| `camera.json`、`arm-settings.json` | 从主配置提取的相机内参与机械臂参数，供单独核对 |
+| 三个 `.service` 文件 | 对应 `/etc/systemd/system/` 下的主程序、标定工作台和 CPU 性能服务 |
+
+快照不含可执行文件。恢复前停止相关服务并备份原文件，按服务路径将程序编译到 `/opt/apriltag-cpp/build-orangepi/apriltag-cpp`，准备标定 Python 环境。使用配套的配置、标定和轨迹，保留状态目录的权限及属主。启用自动抓取前核对机械臂、相机安装位置、串口和运动净空。工程文本沿用仓库的 LF 换行，快照中的板端文件保留原始字节。现场日志、旧备份、缓存、虚拟环境和中间编译产物未归档。
+
 ## 2026-12-28 板卡 192.168.1.242
 
 [board-1.242/](board-1.242/) 对应板端 `/opt/apriltag-cpp` 和本次提交的 [C++ 工程](../apriltag-cpp/)。相机为 1280×1024，Tag 0 黑框边长 40 mm，检测超时 500 ms。工作台保存了 125 个静态点、3196 个自动采样点、52 个补点和 25 个 Yaw 样本。

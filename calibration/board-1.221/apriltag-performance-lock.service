@@ -1,0 +1,12 @@
+[Unit]
+Description=Lock CPU cores and maximum frequency for AprilTag
+After=local-fs.target orangepi-hardware-optimize.service cpufrequtils.service
+Before=apriltag-cpp.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for cpu in /sys/devices/system/cpu/cpu[0-7]; do [ -e "$cpu/online" ] && echo 1 > "$cpu/online" || true; done; for policy in /sys/devices/system/cpu/cpufreq/policy*; do [ -d "$policy" ] || continue; max=$(cat "$policy/cpuinfo_max_freq"); echo performance > "$policy/scaling_governor"; echo "$max" > "$policy/scaling_max_freq"; echo "$max" > "$policy/scaling_min_freq"; done; for state in /sys/devices/system/cpu/cpu*/cpuidle/state*; do [ -e "$state/disable" ] && echo 1 > "$state/disable" || true; done'
+ExecStop=/bin/sh -c 'for state in /sys/devices/system/cpu/cpu*/cpuidle/state*; do [ -e "$state/disable" ] && echo 0 > "$state/disable" || true; done; for policy in /sys/devices/system/cpu/cpufreq/policy*; do [ -d "$policy" ] || continue; echo "$(cat "$policy/cpuinfo_min_freq")" > "$policy/scaling_min_freq"; echo "$(cat "$policy/cpuinfo_max_freq")" > "$policy/scaling_max_freq"; echo ondemand > "$policy/scaling_governor"; done'
+[Install]
+WantedBy=multi-user.target

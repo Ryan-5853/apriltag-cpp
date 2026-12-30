@@ -230,12 +230,17 @@ json resultJson(const Result& v,bool full){
 }
 void drawOverlay(cv::Mat& img,const Result& r,const Config& cfg){
     if(img.channels()==1)cv::cvtColor(img,img,cv::COLOR_GRAY2BGR);
+    // Detected pixels refer to the original frame. Projection below instead
+    // uses calibrated intrinsics scaled from the configured capture size.
+    const double px=r.frame&&!r.frame->gray.empty()?double(img.cols)/r.frame->gray.cols:1.;
+    const double py=r.frame&&!r.frame->gray.empty()?double(img.rows)/r.frame->gray.rows:1.;
+    const auto screen=[px,py](cv::Point2d p){return cv::Point(cvRound(p.x*px),cvRound(p.y*py));};
     double sx=double(img.cols)/cfg.width,sy=double(img.rows)/cfg.height;
     cv::Matx33d k(cfg.calibrated?cfg.fx*sx:img.cols,0,cfg.calibrated?cfg.cx*sx:img.cols/2.,0,cfg.calibrated?cfg.fy*sy:img.cols,cfg.calibrated?cfg.cy*sy:img.rows/2.,0,0,1);
     cv::Mat dist(1,5,CV_64F,const_cast<double*>(cfg.distortion.data()));
     cv::putText(img,"VIEW NED: N=UP E=LEFT D=TOWARDS CAMERA",{8,18},cv::FONT_HERSHEY_SIMPLEX,.43,{255,255,255},1,cv::LINE_AA);
-    for(size_t i=0;i<r.count;++i){const auto& t=r.tags[i];std::vector<cv::Point> points;for(auto p:t.corners)points.emplace_back(cvRound(p.x),cvRound(p.y));cv::polylines(img,points,true,{104,230,103},2);
-        cv::putText(img,"ID "+std::to_string(t.id),t.center,cv::FONT_HERSHEY_SIMPLEX,.6,{104,230,103},2);
+    for(size_t i=0;i<r.count;++i){const auto& t=r.tags[i];std::vector<cv::Point> points;for(auto p:t.corners)points.push_back(screen(p));cv::polylines(img,points,true,{104,230,103},2);
+        cv::putText(img,"ID "+std::to_string(t.id),screen(t.center),cv::FONT_HERSHEY_SIMPLEX,.6,{104,230,103},2);
         if(t.has_pose){
             cv::drawFrameAxes(img,k,dist,t.rvec,t.translation,float(cfg.tag_mm/2),2);
             const auto a=aircraftPose(t);const double s=cfg.tag_mm*.85;

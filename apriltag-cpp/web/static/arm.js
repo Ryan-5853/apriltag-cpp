@@ -36,7 +36,9 @@
     byId('armStop').disabled = busy || !state?.enabled;
     byId('armGrasp').disabled = busy || !state?.gripper_ready || !state.exact_reachable || !state.yaw_ok || state.grabbing || state.close_confirmed;
     byId('armRelease').disabled = busy || !state?.gripper_release_ready;
-    const graspStatus = state?.gripper_error || graspFeedback || graspAvailability();
+    const grip=state?.grip;
+    const graspStatus = (state?.gripper_error || (grip?.cycle ? grip.message : graspFeedback || graspAvailability())) +
+      (grip?.log_error?' · 抓取日志写入异常':'');
     if (byId('armGraspFeedback').textContent !== graspStatus) text('armGraspFeedback', graspStatus);
     byId('armImport').disabled = busy || !state || state.enabled || !file.files.length;
     byId('armClear').disabled = busy || !state || state.enabled || !(state.workspace || state.import_error);

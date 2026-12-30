@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>AprilTag 空间定位</title>
   <link rel="stylesheet" href="/static/style.css?v=localperf1">
-  <link rel="stylesheet" href="/static/arm.css?v=2">
+  <link rel="stylesheet" href="/static/arm.css?v=releaseDelay1">
   <link rel="stylesheet" href="/static/arm-calibration.css">
 </head>
 <body>
@@ -19,6 +19,7 @@
       <span class="badge" id="badge" data-tone="pending">相机连接中</span>
       <span class="badge" id="streamBadge" data-tone="pending">坐标连接中</span>
       <span class="badge" id="activityBadge" data-tone="pending" hidden></span>
+      <a class="link" href="/demo.html" style="gap:7px;text-decoration:none"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4m-5 0h10M10 7l5 3-5 3z"/></svg>演示控制台</a>
     </div>
   </header>
 
@@ -73,6 +74,22 @@
         <div id="rcFeedback" role="status"></div>
         <div class="arm-import"><strong>J6 夹爪</strong><button id="rcOpen">张开</button><button id="rcClose">夹紧</button><button id="rcJawRead">读取夹爪</button><span id="rcJawState" role="status"></span></div>
         <p class="hint">待机或示教时点击即执行。夹爪独立上力，五轴扭矩不变。张开前请托稳负载。</p>
+        <details id="jawLimits">
+          <summary><strong>J6 夹爪极限位置</strong>　<span id="jawSaved">正在读取…</span></summary>
+          <p class="hint">全局用于跟踪、抓取、回收、放飞和急停开爪。普通五轴动作保持夹爪状态。仅待机时可调整，请先停止标定服务。</p>
+          <p id="jawRange"></p>
+          <fieldset id="jawFields" disabled>
+            <div id="jawRows"></div>
+            <div class="arm-import">
+              <button type="button" id="jawSave">保存夹爪设置</button>
+              <button type="button" class="secondary" id="jawUndo">撤销编辑</button>
+              <button type="button" class="secondary" id="jawReset">恢复标定默认值</button>
+            </div>
+          </fieldset>
+          <p id="jawHint" role="status"></p>
+          <p id="jawFeedback" role="status"></p>
+          <p class="hint">编辑、读取和保存均不移动夹爪。测试会按输入值单独驱动 J6（300 ticks/s），不自动保存。硬限位不代表可用行程，请空载小步调整，避免堵转。</p>
+        </details>
         <details open><summary><strong>1　空载示教</strong></summary>
         <p>托稳空载臂，卸力一次。每次拖到新位置后输入不同名称并采集，可连续保存全部点。</p>
         <div class="arm-import"><label>空载点名称<input id="rcName" maxlength="24" placeholder="例如　提起"></label><button id="rcEmpty">采集新空载点</button></div></details>
@@ -172,6 +189,24 @@
       <div><span>处理帧率</span><strong id="fps">—</strong></div>
       <div><span>实际分辨率</span><strong id="resolution">—</strong></div>
     </div>
+    <section class="panel arm-panel" id="overviewLaunch" aria-labelledby="overviewLaunchTitle">
+      <div class="sectionhead">
+        <h2 id="overviewLaunchTitle">子机取放</h2>
+        <span id="overviewLaunchPhase" class="badge" data-tone="pending">正在连接</span>
+      </div>
+      <div class="arm-import">
+        <label>取机轨迹<select id="overviewSlot" disabled></select></label>
+        <label class="delayField">开爪后回程延时（ms）<input type="number" id="overviewDelay" min="0" max="5000" step="1" required disabled></label>
+        <button type="button" class="secondary" id="overviewSaveDelay" disabled>保存为默认</button>
+        <button type="button" id="overviewPickup" disabled>取机</button>
+        <button type="button" id="overviewRelease" disabled>释放</button>
+        <button type="button" id="overviewCancel" class="stop-action" disabled>停止下发</button>
+      </div>
+      <p id="overviewDelayNote" class="hint"></p>
+      <p id="overviewLaunchStatus" role="status"></p>
+      <p id="overviewLaunchError" role="alert"></p>
+      <p class="hint">取机后保持夹紧。确认子机已就绪、路径无障碍，再点释放。开爪指令发出后按输入值延时，随后五轴直接回标定原点，不等待夹爪张开到位。此处不发送就位信号，需要通知子机时请使用<a href="#launch" data-tab-link>子机释放</a>流程。</p>
+    </section>
     <section class="panel arm-panel" aria-labelledby="arm-title">
       <div class="sectionhead">
         <h2 id="arm-title">机械臂追踪</h2>
@@ -212,7 +247,7 @@
             <button id="armStart" type="button" disabled>开始跟踪</button>
             <button id="armStop" class="secondary" type="button" disabled>停止发送</button>
             <button id="armGrasp" type="button" aria-describedby="armGraspFeedback" disabled>手动抓取</button>
-            <button id="rcChildPowerOff" type="button" hidden disabled>子机断电</button>
+            <button id="rcChildPowerOff" type="button" hidden disabled title="目视确认夹稳后单击，立即请求子机断电">已夹稳，断电</button>
             <button id="rcRecover" type="button" aria-describedby="rcRecoverInfo" hidden disabled>回收</button>
             <button id="armRelease" class="secondary" type="button" aria-describedby="armGraspFeedback" disabled>快速松开</button>
           </div>
@@ -244,6 +279,7 @@
                 <label>yaw 误差上限 / °<input name="yaw_tolerance_deg" type="number" min="0" max="180" step="any" required></label>
                 <label>自动抓取 X、Y 各轴容差 / ±mm<input name="xy_tolerance_mm" type="number" min="0" max="10000" step="1" required></label>
                 <label>连续达标 / ms<input name="stable_ms" type="number" min="0" max="5000" step="1" required></label>
+                <label>J6 夹紧容差 / ticks<input name="grip_tolerance_ticks" type="number" min="0" max="500" step="1" required><small>实测位置须连续 3 次在夹紧目标 ± 容差内。空夹也可能达标，断电前务必目视确认已夹稳。</small></label>
                 <label>抓取速度 / ticks/s<input name="grasp_speed" type="number" min="100" max="2400" step="1" required></label>
                 <label>抓取腕部上抬 / ticks<input name="grasp_wrist_lift_ticks" type="number" min="-150" max="150" step="1" required><small>正值上抬，负值下压，0 关闭。仅手动和自动抓取时生效。</small></label>
                 <label>自动抓取<select name="auto_grasp"><option value="0">关闭 · 仅手动</option><option value="1">启用 · 速度、方向和位置达标后抓取</option></select></label>
@@ -461,7 +497,7 @@
 <script src="/static/settings.js?v=launch1224"></script>
 <script src="/static/app.js?v=launch1224"></script>
 <script src="/static/performance.js?v=workspace1"></script>
-<script src="/static/arm.js?v=home1224"></script>
-<script src="/static/recovery.js?v=stepSpeed1"></script><script src="/static/servo-health.js?v=2"></script><script src="/static/arm-calibration.js"></script>
+<script src="/static/arm.js?v=j6pos1"></script>
+<script src="/static/recovery.js?v=j6click2"></script><script src="/static/servo-health.js?v=2"></script><script src="/static/arm-calibration.js"></script>
 </body>
 </html>

@@ -16,7 +16,7 @@ struct Shared {
     uint64_t magic=0;
     pthread_mutex_t packet_mu;pthread_cond_t packet_cv;
     std::atomic<bool> arm_ready{false};
-    std::atomic<bool> child_power_off{false};
+    std::atomic<uint64_t> child_power_until{0}; // CLOCK_MONOTONIC, renewed by verified J6 samples
     std::atomic<int> target_clients{0};
     char target[1024];
     size_t target_size=0;
@@ -31,6 +31,8 @@ struct Shared {
     std::array<std::atomic<uint32_t>,StreamCount> counts{},overflows{};
     char test_config[8192]{},test_started_at[48]{};
     std::array<std::array<Sample,SampleLimit>,StreamCount> samples;
+    // A subset of preview_clients. One encoder serves all viewers.
+    std::atomic<int> demo_preview_clients{0};
 };
 class SharedMap {
     int fd_=-1;

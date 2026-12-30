@@ -1,0 +1,22 @@
+[Unit]
+Description=AprilTag on-demand arm calibration
+BindsTo=apriltag-cpp.service
+After=apriltag-cpp.service
+
+[Service]
+Type=notify
+DynamicUser=yes
+SupplementaryGroups=dialout
+WorkingDirectory=/opt/apriltag-cpp/arm/calibration
+StateDirectory=aptag-arm-calibration
+StateDirectoryMode=0700
+UMask=0077
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=OMP_NUM_THREADS=1
+Environment=APTAG_ARM_SERIAL=/dev/ttyS6
+Environment=APTAG_CALIBRATION_TAG_URL=http://127.0.0.1:5001/api/detections/stream
+Environment=APTAG_CALIBRATION_OPTICAL_FRAME=camera-optical@192.168.1.242:5001
+EnvironmentFile=-/etc/default/aptag-arm-calibration
+ExecStart=/opt/apriltag-cpp/arm/calibration-venv/bin/python -B server.py --embedded --port 8765 --data-dir /var/lib/aptag-arm-calibration --tag-url ${APTAG_CALIBRATION_TAG_URL} --optical-frame ${APTAG_CALIBRATION_OPTICAL_FRAME}
+TimeoutStartSec=20
+TimeoutStopSec=20

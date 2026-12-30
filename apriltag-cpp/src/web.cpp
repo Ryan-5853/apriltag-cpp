@@ -167,7 +167,7 @@ static auto resultStream(Shared& shared, std::atomic<int>& clients, const char* 
                     // Read the operator's latch at delivery time, independently of target validity.
                     message.append(packet,0,packet.size()-1);
                     message += shared.arm_ready.load() ? R"(,"arm_ready":true)" : R"(,"arm_ready":false)";
-                    message += shared.child_power_off.load() ? R"(,"child_power_off":true})"
+                    message += shared.child_power_until.load()>nowNs() ? R"(,"child_power_off":true})"
                                                             : R"(,"child_power_off":false})";
                 } else message += packet;
                 message += "\n\n";
@@ -389,7 +389,9 @@ int runWeb(Shared& shared,const std::string& runtime,const std::string& web,cons
                     throw std::runtime_error("需要 JSON");
                 request["body"]=body;
             }
-            if(action=="arm_start"||(action=="arm_recovery"&&(body.value("op","")=="teach"||body.value("op","")=="writeProtection"))){
+            const auto op=action=="arm_recovery"?body.value("op",""):std::string{};
+            if(action=="arm_start"||op=="teach"||op=="overviewPickup"||op=="writeProtection"||
+               op=="jawSave"||op=="jawReset"||op=="jawTest"||op=="jawRead"||op=="jaw"){
                 mode_lock.lock();
                 if(calibrationRunning()){
                     reply(res,{{"error","请先停止机械臂标定服务"}},409);
@@ -416,8 +418,10 @@ int runWeb(Shared& shared,const std::string& runtime,const std::string& web,cons
     server.Get("/api/arm/target/stream",resultStream(shared,shared.target_clients,"target",true));
     server.Get("/api/coordinates/stream",resultStream(shared,shared.coordinate_clients,"coordinates"));
     server.Get("/api/detections/stream",resultStream(shared,detection_clients,"detections"));
-    server.Get("/video_feed",[&](const auto&,httplib::Response& res){
+    server.Get("/video_feed",[&](const httplib::Request& req,httplib::Response& res){
         if(shared.preview_clients.fetch_add(1)>=2){shared.preview_clients--;reply(res,{{"error","Preview stream limit is 2"}},503);return;}
+        const bool demo=req.has_param("demo");
+        if(demo)++shared.demo_preview_clients;
         auto seq=std::make_shared<uint64_t>(0);res.set_header("Cache-Control","no-store");
         res.set_chunked_content_provider("multipart/x-mixed-replace; boundary=frame",[&,seq](size_t,httplib::DataSink& sink){
             std::vector<uint8_t> jpeg;{PacketLock lock(shared);waitPacket(shared,*seq,true);if(shared.shutdown){sink.done();return false;}
@@ -425,7 +429,7 @@ int runWeb(Shared& shared,const std::string& runtime,const std::string& web,cons
             if(jpeg.empty())return sink.write("\r\n",2);
             std::string header="--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "+std::to_string(jpeg.size())+"\r\n\r\n";
             return sink.write(header.data(),header.size())&&sink.write(reinterpret_cast<char*>(jpeg.data()),jpeg.size())&&sink.write("\r\n",2);
-        },[&](bool){shared.preview_clients--;});
+        },[&,demo](bool){if(demo)--shared.demo_preview_clients;--shared.preview_clients;});
     });
     if(!server.set_mount_point("/",web))throw std::runtime_error("Web asset directory not found: "+web);
     bool engine_exited=false;std::atomic<bool> finished{false};

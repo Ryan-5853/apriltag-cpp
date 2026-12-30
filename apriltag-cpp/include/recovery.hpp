@@ -25,9 +25,10 @@ struct Recovery {
     std::atomic<bool>* signal=nullptr;
     std::string phase="idle",slot,cycle;
     ArmPose park{};
+    bool overview=false;
     void cancel(std::string why) {
         if(signal) signal->store(false);
-        phase="idle";slot.clear();cycle.clear();
+        phase="idle";slot.clear();cycle.clear();overview=false;
         queue=json::array();index=0;due=hold=expiry=0;sentPose.reset();message=why;
     }
     void complete(const std::string& msg) {
@@ -36,7 +37,7 @@ struct Recovery {
             phase="waiting";message="轨迹已下发，请目视确认夹持和就位";
         } else cancel(phase=="returning"?"收回指令已下发，请检查实际位置":msg);
     }
-    void pickup(const std::string& name,const json& servos,Serial& bus) {
+    void pickup(const std::string& name,const json& servos,Serial& bus,std::optional<ArmPose> home=std::nullopt) {
         auto steps=resolve(data,data.at("paths").at(name),servos);
         bool clamped=false,lift=false;
         for(const auto& row:steps){
@@ -46,15 +47,27 @@ struct Recovery {
             if(clamped&&row.contains("q"))lift=true;
         }
         require(lift,"需要夹紧事件和后续放飞姿态");
-        require(data.contains("park"),"请先设置收回点");
-        park=valid(data.at("points").at(data.at("park").get<std::string>()).at("empty"),servos);
+        if(home) park=valid(*home,servos);
+        else {
+            require(data.contains("park"),"请先设置收回点");
+            park=valid(data.at("points").at(data.at("park").get<std::string>()).at("empty"),servos);
+        }
         torque=bus.torqueStates();
         for(int i=0;i<5;i++)require(torque.at(i)==1,"请先锁定五轴");
         current(bus.goals(),servos);
         cancel("开始取机");
+        overview=home.has_value();
         slot=name;cycle=std::to_string(nowNs());phase="picking";queue=std::move(steps);
     }
+    void releaseHome(const json& req,int delayMs,const std::function<uint64_t()>& open) {
+        require(overview&&phase=="waiting"&&!cycle.empty()&&req.at("cycle")==cycle,
+                "请等待主页取机完成并确认本轮夹持状态");
+        try { due=open()+uint64_t(delayMs)*Millisecond; }
+        catch(...) {cancel("开爪指令未确认，已停止回程，请检查夹爪");throw;}
+        phase="opening";message="已下发开爪，回程延时 "+std::to_string(delayMs)+" ms";
+    }
     void confirmLaunch(const json& req,const std::function<void()>& open) {
+        require(!overview,"请在运行总览点击释放");
         require(!cycle.empty()&&req.at("cycle")==cycle,"本轮抓取已改变，请刷新");
         if(req.at("op")=="positioned"){
             require(phase=="waiting","请等待抓取轨迹完成");

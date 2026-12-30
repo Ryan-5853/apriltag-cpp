@@ -2,6 +2,10 @@
 
 板卡主程序位于 [apriltag-cpp/](apriltag-cpp/)。它通过 USB V4L2 相机识别 `tag36h11`，计算毫米位姿，并通过 Web UI、HTTP 和 SSE 输出坐标。Web UI 提供视频预览、相机设置、性能测试、系统日志、SO-ARM101 机械臂追踪和标定工作台。
 
+## 2026-12-30 板卡 192.168.1.221
+
+[当前工程](apriltag-cpp/) 包含机械臂 J6 夹爪控制、抓取事件记录和演示页面。[板卡快照](calibration/board-1.221/) 保存了主配置、夹爪参数、标定工作台、运行查表、回收与取机轨迹以及三个 systemd 单元。取机轨迹新增「插槽1放入靠近」示教点。请查阅[快照校验与恢复说明](calibration/README.md)。
+
 ## 2026-12-28 板卡 192.168.1.242
 
 [板卡归档](calibration/board-1.242/) 保存了运行配置、相机和机械臂标定、运行表、两套轨迹及 systemd 单元。当前目标为 Tag 0，黑框边长 40 mm。板卡界面为 [192.168.1.242:5001](http://192.168.1.242:5001/)。[回收](apriltag-cpp/RECOVERY.md)和[子机释放](apriltag-cpp/LAUNCH.md)分别保存「抓取到槽1」和「槽位1取机」。恢复路径和校验方法见[归档说明](calibration/README.md)。

@@ -1,0 +1,12 @@
+{
+  "close_ticks": 1503,
+  "open_ticks": 2620,
+  "servo": {
+    "max_ticks": 2852,
+    "min_ticks": 1458,
+    "mode": 0,
+    "model": 777,
+    "offset_register": 1638
+  },
+  "version": 1
+}

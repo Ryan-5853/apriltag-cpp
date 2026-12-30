@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b1015">
+<title>视觉对接控制台 · AprilTag</title>
+<link rel="stylesheet" href="/static/demo.css?v=2">
+<script defer src="/static/demo-map.js?v=2"></script>
+<script defer src="/static/demo.js?v=j6click2"></script>
+<script defer src="/static/demo-record.js?v=2"></script>
+</head>
+<body>
+<svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
+<symbol id="camera" viewBox="0 0 24 24"><path d="M3 6h4l2-3h6l2 3h4v14H3z"/><circle cx="12" cy="13" r="4"/></symbol>
+<symbol id="layers" viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
+<symbol id="scope" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 1v6m0 10v6M1 12h6m10 0h6"/><circle cx="12" cy="12" r="1"/></symbol>
+<symbol id="wave" viewBox="0 0 24 24"><path d="M1 12h5l3-9 5 18 3-9h6"/></symbol>
+<symbol id="pose" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zm0 20V12L3 7m9 5 9-5"/></symbol>
+<symbol id="full" viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/></symbol>
+<symbol id="back" viewBox="0 0 24 24"><path d="M21 12H3m8-8-8 8 8 8"/></symbol>
+<symbol id="power" viewBox="0 0 24 24"><path d="M12 2v9m-5.7-6a9 9 0 1 0 11.4 0"/></symbol>
+<symbol id="play" viewBox="0 0 24 24"><path d="M6 3v18l15-9z" stroke-linejoin="round" fill="currentColor"/></symbol>
+<symbol id="stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1" fill="currentColor"/></symbol>
+<symbol id="up" viewBox="0 0 24 24"><path d="M4 14v6h16v-6M12 16V3m-6 6 6-6 6 6"/></symbol>
+<symbol id="fly" viewBox="0 0 24 24"><path d="m2 10 20-8-8 20-3-9zM11 13 22 2"/></symbol>
+<symbol id="close" viewBox="0 0 24 24"><path d="M8 2v4h8V2M4 11V7h16v4m-16 0v6l4 4m12-10v6l-4 4"/><rect x="9" y="13" width="6" height="5" rx="1"/></symbol>
+<symbol id="open" viewBox="0 0 24 24"><path d="M8 2v4h8V2M4 11V7h16v4M4 11l-2 5 3 4m15-9 2 5-3 4m-7-9v10m-3-3 3 3 3-3"/></symbol>
+<symbol id="return" viewBox="0 0 24 24"><path d="m8 3-6 6 6 6M2 9h12a7 7 0 1 1 0 14h-4"/></symbol>
+<symbol id="abort" viewBox="0 0 24 24"><path d="M8 2h8l6 6v8l-6 6H8l-6-6V8zM12 7v6m0 3v1"/></symbol>
+</defs></svg>
+<header class="top">
+  <div class="brand">
+    <svg viewBox="0 0 42 42" aria-hidden="true"><path d="M3 16V6l16-3M26 3l13 3v10m0 10v10l-13 3m-7 0L3 36V26" fill="none" stroke="currentColor" stroke-width="3"/><path d="m10 27 11-17 11 17-11-5z" fill="currentColor"/><path d="m17 29 4-2 4 2-4 3z" fill="#fff"/></svg>
+    <div><h1>视觉对接控制台</h1><span>APRILTAG &nbsp; / &nbsp; DOCKING</span></div>
+  </div>
+  <div class="network">
+    <span class="dot" id="cameraState">相机连接中</span>
+    <span class="dot" id="armState">机械臂连接中</span>
+    <span class="dot" id="mode">抓取模式</span>
+  </div>
+  <time id="clock">--:--:--</time>
+  <div class="top-actions">
+    <button id="record" title="在本机录制整个演示页（无声）" aria-label="开始录制整个演示页" aria-pressed="false"><i></i><span>录制</span></button>
+    <a href="/#overview" title="返回运行总览"><svg><use href="#back"/></svg><span>总览</span></a>
+    <button id="fullscreen" title="切换全屏" aria-label="切换全屏"><svg><use href="#full"/></svg></button>
+  </div>
+</header>
+<main>
+  <section class="panel vision">
+    <div class="heading"><h2><svg><use href="#camera"/></svg>相机实况</h2><span class="aux" id="resolution">—</span>
+      <button id="cameraBtn" class="iconAction" disabled><svg><use href="#power"/></svg><span>相机</span></button>
+    </div>
+    <div class="viewport" id="viewport">
+      <img id="feed" alt="实时相机预览，检测到标签时显示轮廓、编号、轴线及机头方向" hidden>
+      <div id="emptyFeed">正在连接预览</div>
+      <div class="finder" aria-hidden="true"><i></i><i></i><i></i><i></i><b></b></div>
+    </div>
+    <div class="under"><span class="dot" id="tagState">等待画面</span><span id="previewTags"></span><span class="nose">机头</span><span id="previewRate" title="按板卡编码帧数统计的预览帧率"></span><span class="mono" id="frame">F —</span></div>
+  </section>
+  <section class="panel workspace">
+    <div class="heading"><h2><svg><use href="#layers"/></svg>机械臂查表空间</h2><span id="sliceHeight" class="aux mono">H — mm</span></div>
+    <div class="mapHost"><canvas id="map" aria-label="机械臂查表高度切片、目标与标签投影"></canvas></div>
+    <div class="under legend"><span>可查区域</span><span>追踪目标</span><span>Tag 投影</span><span id="reach">待查表</span></div>
+    <div class="uvh" title="机械臂查表目标坐标，非关节实测"><span>U <b id="U">—</b></span><span>V <b id="V">—</b></span><span>H <b id="H">—</b></span><small>mm</small></div>
+  </section>
+  <section class="panel docking">
+    <div class="heading"><h2><svg><use href="#scope"/></svg>对接判据</h2><span id="gateState" class="dot">等待读数</span></div>
+    <div class="target-grid">
+      <div class="reticle"><canvas id="alignment" aria-label="停机坪平面相对偏差，虚线矩形为允许范围"></canvas></div>
+      <div class="sideStats">
+        <div><span>悬停目标 <small>mm</small></span><strong id="aim">—</strong></div>
+        <div><span>机械臂方位</span><strong id="bearing">—</strong></div>
+        <div><span>机头方位</span><strong id="heading">—</strong></div>
+      </div>
+    </div>
+    <div class="measure" id="gates">
+      <div class="gateLabels"><span>自动抓取条件</span><span>观测值</span><span>门限</span></div>
+    </div>
+    <div class="stability">
+      <div><span>连续稳定</span><span class="mono"><b id="duration">—</b> / <span id="durationLimit">—</span> ms</span></div>
+      <div class="timer"><div id="progress"></div></div>
+    </div>
+  </section>
+  <section class="panel performance">
+    <div class="heading"><h2><svg><use href="#wave"/></svg>视觉链路</h2><span class="aux" id="camMeta">—</span></div>
+    <div class="trends">
+      <div><div class="caption">处理帧率 <small>FPS</small></div><strong id="fps">—</strong><canvas id="fpsPlot" aria-label="近二十秒处理帧率趋势"></canvas></div>
+      <div><div class="caption">驱动到坐标 <small>ms</small></div><strong id="latency">—</strong><canvas id="latencyPlot" aria-label="近二十秒驱动至坐标延时趋势"></canvas></div>
+    </div>
+    <div class="metaGrid">
+      <span>采集 <b id="capture">—</b></span>
+      <span>曝光 <b id="exposure">—</b></span>
+      <span>模式 <b id="scan">—</b></span>
+      <span>解码 <b id="decode">—</b></span>
+      <span>检测 <b id="detect">—</b></span>
+      <span>位姿 <b id="solve">—</b></span>
+    </div>
+  </section>
+  <section class="panel pose">
+    <div class="heading"><h2><svg><use href="#pose"/></svg>目标位姿</h2><span class="aux" id="tagMeta">—</span></div>
+    <div class="poseContent">
+      <div class="att"><canvas id="horizon" aria-label="机体横滚、俯仰姿态仪"></canvas></div>
+      <div class="poseData">
+        <div class="vector"><div>光学坐标 <small>mm</small></div><div><span>X <b id="x">—</b></span><span>Y <b id="y">—</b></span><span>Z <b id="z">—</b></span></div></div>
+        <div class="vector"><div>机体姿态 <small>FRD · °</small></div><div><span>R <b id="roll">—</b></span><span>P <b id="pitch">—</b></span><span>Y <b id="yaw">—</b></span></div></div>
+        <div class="errors"><span>重投影 <b id="error">—</b></span><span>查表 <b id="lookup">—</b></span></div>
+      </div>
+    </div>
+  </section>
+</main>
+<footer class="console">
+  <div class="summary">
+    <div class="runLabel" id="task">系统状态</div>
+    <div id="info" role="status" aria-live="polite">正在同步板卡</div>
+    <div class="route" id="route">等待读取轨迹</div>
+  </div>
+  <div class="deck">
+    <div class="group">
+      <button id="pickup" disabled><svg><use href="#up"/></svg><span>取机</span></button>
+      <button id="launch" disabled><svg><use href="#fly"/></svg><span>释放</span></button>
+    </div>
+    <div class="group">
+      <button id="track" class="primary" disabled><svg><use href="#play"/></svg><span>开始跟踪</span></button>
+      <button id="grasp" disabled><svg><use href="#close"/></svg><span>手动抓取</span></button>
+      <button id="release" disabled><svg><use href="#open"/></svg><span>快速松开</span></button>
+    </div>
+    <div class="group">
+      <button id="powerOff" disabled title="目视确认夹稳后单击，立即请求子机断电"><svg><use href="#power"/></svg><span>已夹稳，断电</span></button>
+      <button id="recover" disabled><svg><use href="#return"/></svg><span>回收</span></button>
+    </div>
+    <div class="group brakes">
+      <button id="halt" disabled><svg><use href="#stop"/></svg><span>停止发送</span></button>
+      <button id="emergency" disabled title="急停将立即开爪并回原点"><svg><use href="#abort"/></svg><span>急停 · 开爪回原点</span></button>
+    </div>
+  </div>
+</footer>
+<dialog id="slots"><div class="heading"><h2>选择取机轨迹</h2><button id="dismiss">取消</button></div><div id="choices"></div></dialog>
+<div id="recordNotice" role="status" hidden><span></span><a hidden>重新下载</a><button type="button" aria-label="关闭录制提示">×</button></div>
+</body>
+</html>
