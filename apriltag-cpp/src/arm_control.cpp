@@ -498,6 +498,7 @@ json armDefaults() {
             {"speed",300},{"acceleration",50},{"max_age_ms",100},{"min_margin",0},
             {"track_back_mm",40.},{"track_left_mm",0.},{"track_up_mm",0.},
             {"yaw_offset_deg",0.},{"yaw_tolerance_deg",5.},{"auto_grasp",0},{"xy_tolerance_mm",30},{"horizontal_mm_s",60},{"vertical_mm_s",40},{"stable_ms",200},
+            {"auto_grasp_guard_ms",1000},
             {"min_height_mm",ArmLookup::DefaultMinHeight},{"max_height_mm",ArmLookup::DefaultMaxHeight},{"post_custom",0},{"post_wait_ms",1000},{"post_speed",1000},
             {"post_u_mm",0.},{"post_v_mm",0.},{"post_h_mm",300.},
             {"grip_tolerance_ticks",100},{"grasp_speed",2400},{"grasp_wrist_lift_ticks",0},{"extension_mm",125.84288393071735},{"extension_deg",0.},{"extension_z_mm",0.}};
@@ -527,6 +528,7 @@ void validateArm(const json& arm) {
     intParam(arm,"horizontal_mm_s",0,10000);
     intParam(arm,"vertical_mm_s",0,10000);
     intParam(arm,"stable_ms",0,5000);
+    intParam(arm,"auto_grasp_guard_ms",0,10000);
     intParam(arm,"post_custom",0,1);
     intParam(arm,"post_wait_ms",0,60000);
     intParam(arm,"post_speed",100,MaxSpeed);
@@ -604,6 +606,13 @@ struct ArmControl::Impl {
     bool manual=false,grabbing=false,closed=false,auto_blocked=false;
     std::optional<HomeMotion> homing;
     bool startup_home=false;
+    // Unset until the first successful tracking write of this session.
+    std::optional<uint64_t> auto_ready_at;
+    bool guardActive(uint64_t stamp) const {
+        return enabled && !auto_blocked && !emergency && !launch.teaching && !recovery.teaching &&
+               config.at("auto_grasp")==1 && config.at("auto_grasp_guard_ms")!=0 &&
+               (!auto_ready_at || stamp<*auto_ready_at);
+    }
     std::unique_ptr<Serial> bus;
     uint64_t generation=0,revision=0,not_before=0,tx=0,busy=0;
     Recovery recovery,launch;
@@ -902,10 +911,10 @@ struct ArmControl::Impl {
         emergency=open_pending=open_sent=false;
         manual=grabbing=closed=auto_blocked=false;
         gripper_error.clear();
-        homing.reset();startup_home=false;
+        homing.reset();startup_home=false;auto_ready_at.reset();
         level_command_pitch_deg.reset();
         level_parking=level_home_target_sent=false;
-        result=json::object();
+        result={{"stable_ms",0}};
         not_before=nowNs();
         changed.notify_one();
     }
@@ -1061,7 +1070,8 @@ struct ArmControl::Impl {
                     level_command_pitch_deg=0;
                     startup_home=false;home_due=0;
                     latest={};not_before=nowNs();level_due=not_before+max_age;
-                    result={{"message","已下发五轴原点，等待新目标"}};
+                    stable_since=0;history.clear();
+                    result={{"stable_ms",0},{"message","已下发五轴原点，等待新目标"}};
                     continue;
                 }
                 // One read per cycle. On a fault suspend motion and timers. Never
@@ -1104,26 +1114,25 @@ struct ArmControl::Impl {
                         const auto requested=recovery.phase=="connecting"?recovery.slot:std::string{};
                         recovery.begin(lookup->servos());
                         if(grip.monitor) record("recovery",{{"mode",recovery.data.at("mode")}});
-                        if(!requested.empty()) recovery.pickup(requested,lookup->servos(),*bus,overviewHome());
+                        if(!requested.empty()) recovery.pickup(requested,lookup->servos(),*bus,true);
                     }
                     level_parking=level_home_target_sent=false;
                     level_due=home_due=0;
                     if(recovery.overview&&recovery.phase=="opening") {
                         if(now<recovery.due){level_due=recovery.due;continue;}
-                        // One five-axis sync write. Match the live loss-of-tag speed and
-                        // acceleration, scaling individual axes by distance as in startup home.
+                        // Use the taught target latched at pickup. No second move to home.
                         const auto from=Recovery::current(bus->goals(),lookup->servos());
                         const auto frame=levelGoals(from,recovery.park,settings.at("speed"),
                                                     settings.at("acceleration"),true);
                         if(!bus->trySend(frame)){
                             if(nowNs()>recovery.due+100*Millisecond)
-                                throw std::runtime_error("串口忙，未能下发回原点指令");
+                                throw std::runtime_error("串口忙，未能下发释放后姿态");
                             level_due=nowNs()+Millisecond;
                             continue;
                         }
                         ++tx;
                         enabled=false;reset();
-                        launch.message="已同步下发五轴原点目标，请确认实际位置";
+                        launch.message="已下发释放后姿态，请确认实际位置";
                         continue;
                     }
                     const bool repeat=!recovery.teaching&&!recovery.forwardBlocked&&
@@ -1164,13 +1173,16 @@ struct ArmControl::Impl {
                 const bool xy_ok=visible&&xyGate(current,settings)&&xyGate(latest,settings);
                 if (last_xy_break!=xy_break) stable_since=0;
                 last_xy_break=xy_break;
-                if (!aligned_yaw||!can_grasp||!slow||!xy_ok) stable_since=0;
+                // A frame captured during startup cannot count, even if processed later.
+                const bool counting=drive&&verified&&level&&!retreat&&!paused&&!auto_blocked&&
+                    !recovery.teaching&&!guardActive(current.stamp);
+                if (!counting||!aligned_yaw||!can_grasp||!slow||!xy_ok) stable_since=0;
                 else if (!stable_since) stable_since=current.stamp;
                 const auto stable=stable_since?(current.stamp-stable_since)/Millisecond:0;
                 next["stable_ms"]=stable;
                 next["exact_reachable"]=visible&&can_grasp;
                 if (!frozen.ticks&&(!visible||!can_grasp)) grabbing=false;
-                const bool automatic=settings.at("auto_grasp").get<int>()&&!auto_blocked&&stable_since&&
+                const bool automatic=counting&&settings.at("auto_grasp").get<int>()&&stable_since&&
                     stable>=uint64_t(settings.at("stable_ms").get<int>());
                 if (drive&&verified&&level&&visible&&can_grasp&&!frozen.ticks&&!closed&&gripper_error.empty()
                     &&jawTarget(true)&&aligned_yaw&&(manual||automatic)
@@ -1260,6 +1272,8 @@ struct ArmControl::Impl {
                                 const auto frame=levelGoals(*level_command,*waypoint,speed,acceleration,true);
                                 if (bus->trySend(frame)) {
                                     const auto written=nowNs();
+                                    if (!auto_ready_at&&fresh_target&&!park&&!locked&&!retreat)
+                                        auto_ready_at=written+uint64_t(settings.at("auto_grasp_guard_ms").get<int>())*Millisecond;
                                     level_command=waypoint;level_sent=true;
                                     yaw=(*waypoint)[0];
                                     level_command_pitch_deg=level->errorTicks(*waypoint)*level->degrees_per_tick;
@@ -1507,20 +1521,26 @@ json ArmControl::recovery(const json& req,std::atomic<bool>* ready) {
         d.validateJaw(req);
     }
     if((op=="teach"||op=="jaw")&&!d.jawConfigError.empty()) throw std::runtime_error(d.jawConfigError);
-    if(op=="overviewPickup") {
+    if(op=="captureReleasePose"){
+        Recovery::require(launch&&d.model&&d.enabled&&!d.quit&&r.teaching&&r.active&&
+                          d.verified&&d.bus&&!d.paused&&!d.emergency&&!r.running()&&r.phase=="idle",
+                          "请先进入释放控制，等待五轴就绪并停稳");
+        r.captureReleasePose(d.model->workspace().at("key"),d.model->servos(),*d.bus);
+    } else if(op=="overviewPickup") {
         Recovery::require(launch&&!d.quit&&d.model&&!r.running()&&r.phase=="idle"&&
             (!d.enabled||(r.teaching&&r.active&&d.verified&&d.bus&&!d.paused&&!d.emergency)),
             "请停止其他动作，确认放飞控制空闲");
         Recovery::require(d.jawTarget(false)&&d.jawTarget(true),"请检查夹爪设置");
-        Recovery::require(r.data.at("key")==d.model->workspace().at("key"),"工作流已变更，请检查放飞轨迹");
+        Recovery::require(!r.mismatch(d.model->workspace().at("key")),"工作流已变更，请检查放飞轨迹");
+        Recovery::require(r.releaseReady(d.model->workspace().at("key"),d.model->servos()),
+                          "请先在子机释放页采集有效的释放后姿态");
         const auto name=req.at("name").get<std::string>();
         Recovery::require(!name.empty()&&r.data.at("paths").contains(name),"请选择已保存的放飞轨迹");
-        const auto home=d.overviewHome();
         if(!d.enabled) {
             Recovery::require(availablePort(d.config.at("serial_device"),d.mavlink),"机械臂串口不可用");
             d.reset();r.signal=ready;d.serial_error.clear();r.teaching=true;d.enabled=true;
             r.slot=name;r.phase="connecting";r.overview=true;r.message="正在核对舵机";
-        } else r.pickup(name,d.model->servos(),*d.bus,home);
+        } else r.pickup(name,d.model->servos(),*d.bus,true);
         ++d.revision;d.changed.notify_one();
     } else if(op=="teach"){
         if(d.enabled||d.quit||!d.model||!availablePort(d.config.at("serial_device"),d.mavlink))
@@ -1536,7 +1556,8 @@ json ArmControl::recovery(const json& req,std::atomic<bool>* ready) {
                 r.pickup(req.at("name").get<std::string>(),d.model->servos(),*d.bus);
             }else if(op=="releaseHome") {
                 const int delay=req.contains("delay_ms")?intParam(req,"delay_ms",0,5000):d.releaseDelayMs;
-                r.releaseHome(req,delay,[&]{
+                // Retain the existing releaseHome wire operation for both web clients.
+                r.releaseToPose(req,d.model->servos(),delay,[&]{
                     const int target=d.jawTarget(false).value();
                     d.jaw=nullptr;
                     d.bus->openImmediately(target);
@@ -1580,10 +1601,13 @@ json ArmControl::recovery(const json& req,std::atomic<bool>* ready) {
         ++d.revision;d.changed.notify_one();
     }
     return {{"release_delay_ms",d.releaseDelayMs},{"delay_warning",d.delayWarning},
+            {"release_pose_ready",launch&&d.model&&r.releaseReady(d.model->workspace().at("key"),d.model->servos())},
             {"home_speed",d.config.at("speed")},{"home_acceleration",d.config.at("acceleration")},
             {"overview",r.overview},{"phase",r.phase},{"cycle",r.cycle},{"slot",r.slot},{"launch_active",d.launch.teaching},{"library",r.data},{"semi_path",r.semiPath()},
             {"can_recover",!launch&&d.canRecover()},{"grip",d.gripState()},
             {"can_power_off",!launch&&d.powerUntil&&d.canRecover()&&d.gripOK()&&!d.grip.allowed},
+            {"workspace_key",d.model?d.model->workspace().at("key"):json(nullptr)},
+            {"library_mismatch",d.model&&r.mismatch(d.model->workspace().at("key"))},
             {"teaching",r.teaching},{"ready",d.verified&&r.active},
             {"enabled",d.enabled},{"running",r.running()},{"actual",r.actual},{"goal",r.goal},{"torque",r.torque},{"jaw",d.jaw},{"jaw_settings",d.jawSettings()},{"limits",d.model?d.model->servos():json(nullptr)},
             {"message",!d.serial_error.empty()?d.serial_error:r.message}};
@@ -1750,7 +1774,13 @@ json ArmControl::status() const {
         result["close_confirmed"]=d.closed;
         result["grip"]=d.gripState();
         result["startup_home"]=d.startup_home;
-        result["auto_armed"]=d.enabled&&!d.startup_home&&!d.launch.teaching&&!d.recovery.teaching&&!d.auto_blocked&&d.config.at("auto_grasp").get<int>()!=0;
+        const bool guarding=d.guardActive(now);
+        result["auto_grasp_guard_waiting"]=guarding&&!d.auto_ready_at;
+        result["auto_grasp_guard_remaining_ms"]=guarding&&d.auto_ready_at
+            ?(*d.auto_ready_at-now+Millisecond-1)/Millisecond:0;
+        if (!d.enabled||guarding||d.startup_home||d.paused||!result.contains("stable_ms"))result["stable_ms"]=0;
+        result["auto_armed"]=d.enabled&&d.verified&&!d.paused&&!d.emergency&&!d.startup_home&&!guarding&&
+            !d.launch.teaching&&!d.recovery.teaching&&!d.auto_blocked&&d.config.at("auto_grasp").get<int>()!=0;
         result["enabled"]=d.enabled;
         result["motion_paused"]=d.paused;
         result["serial_verified"]=d.verified;

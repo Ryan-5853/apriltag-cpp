@@ -336,13 +336,16 @@ function render(){
   text('aim',s?.config?.landing?.target_pad_mm?.map(n=>num(n,0)).join(' / ')||'—');
   text('bearing',num(motion.arm_yaw_deg,1,'°'));text('heading',num(motion.aircraft_yaw_deg,1,'°'));
   const ph=a?.post_state;
+  const starting=currentTask?.id==='track';
+  const guard=a?.auto_grasp_guard_remaining_ms;
   text('gateState',!s||!a?'等待数据':err?'目标冲突':l?.teaching||r?.teaching?'人工控制':
-    ph==='recovery'?'回收阶段':a.close_confirmed?(a.grip?.position_ok?'J6 位置达标':'夹紧待核对'):a.grabbing?'抓取中':!target?'等待目标':
+    ph==='recovery'?'回收阶段':a.close_confirmed?(a.grip?.position_ok?'J6 位置达标':'夹紧待核对'):a.grabbing?'抓取中':
+    starting?'正在启动':a.auto_grasp_guard_waiting?'等待首次跟随':guard>0?'启动保护 '+guard+' ms':!target?'等待目标':
     !cfg.auto_grasp?'手动模式':!a.auto_armed?'自动未启用':!motion.exact_reachable?'精确点受限':motion.stable_ms>0?'稳定计时':'等待达标',
     a?.close_confirmed||a?.grabbing||motion.stable_ms>0?'good':err?'warn':'');
   const values=[xy?.[0],xy?.[1],motion.yaw_error_deg,motion.horizontal_mm_s,motion.vertical_mm_s,uvh?.[2],margin];
   gates.forEach((f,i)=>f(cfg,values[i],i===5&&motion.height_blocked));
-  const stable=motion.stable_ms;
+  const stable=!a?undefined:starting||!a.enabled||guard>0||a.auto_grasp_guard_waiting?0:motion.stable_ms??0;
   text('duration',num(stable,0));text('durationLimit',num(cfg?.stable_ms,0));
   const fraction=finite(stable)&&cfg?.stable_ms>0?clamp(stable/cfg.stable_ms,0,1):0;
   if(progressValue!==fraction){
@@ -375,12 +378,12 @@ function render(){
 }
 
 let feedback=null;
-const all=['cameraBtn','pickup','launch','track','grasp','release','recover','powerOff','halt','emergency'];
+const all=['cameraBtn','pickup','launch','track','grasp','release','recover','powerOff','reset','emergency'];
 let actions=new Map();
 function buttons(s,a,r,l,armMode,flow,active){
   const state=!!(a&&r&&l),same=state&&a.enabled===r.enabled&&a.enabled===l.enabled;
   const off=same&&!a.enabled,launchMode=l?.teaching,teaching=launchMode||r?.teaching;
-  const track=same&&a.enabled&&!teaching&&!r.launch_active;
+  const track=same&&a.enabled&&!teaching&&!r.launch_active&&!a.emergency;
   const port=a?.serial_ports?.includes(a.config.serial_device);
   const calibration=live('cal');
   const usable=off&&port&&calibration?.running===false&&a.workspace&&!a.gripper_error;
@@ -392,31 +395,47 @@ function buttons(s,a,r,l,armMode,flow,active){
   function allow(id,yes,name,url,data={},priority=false){
     const b=$(id);
     if(name&&b.querySelector('span').textContent!==name)b.querySelector('span').textContent=name;
-    const enabled=!!yes&&(!currentTask||priority&&currentTask.id!==id);
+    const enabled=!b.hidden&&!!yes&&(!currentTask||priority&&currentTask.id!==id);
     if(b.disabled===enabled)b.disabled=!enabled;
     if(enabled)next.set(id,{id,url,data,name,priority});
   }
   const taking=launchMode&&!idle;
   const pending=currentTask?.id;
-  const mayStop=a?.enabled||r?.enabled||l?.enabled||pending==='track'||pending==='pickup';
-  const cancel=launchMode&&!idle;
-  const launchCanStart=idle&&same&&(usable||launchMode&&l.ready)&&a.workspace&&
+  // Keep the emergency surface available while a command or a status refresh is in flight.
+  const pickupPending=pending==='pickup';
+  const trackPending=pending==='track';
+  const holding=pickupPending||!!teaching||!!r?.launch_active;
+  const stopping=pending==='emergency'||pending==='reset';
+  const busyArm=!!(a?.enabled||r?.enabled||l?.enabled||pickupPending||trackPending||stopping);
+  const resetReady=!!(a?.enabled&&a.emergency&&a.home_target_sent&&!holding&&!stopping);
+  const left=resetReady?'reset':busyArm?'emergency':'track';
+  const right=pickupPending||taking||pending==='launch'?'launch':
+    trackPending||(!holding&&busyArm)?'powerOff':'pickup';
+  for(const id of ['track','emergency','reset'])$(id).hidden=id!==left;
+  for(const id of ['pickup','launch','powerOff'])$(id).hidden=id!==right;
+  const canBrake=left==='emergency'&&!stopping&&!a?.emergency;
+  // The launch controller rejects emergencyHome. Disabling control clears its queue
+  // and pending release delay without changing the gripper or commanding a home move.
+  const brakeIsHold=holding||(!trackPending&&busyArm&&(!a||(!l&&a.post_state==='recovery')));
+  text('stopMode',a?.emergency?'正在回程':brakeIsHold?'保持目标':'开爪回原点');
+  $('emergency').title=brakeIsHold?'立即退出控制，停止后续指令，保持最后目标和扭矩，不开爪':'急停将立即开爪并回原点';
+  const launchCanStart=idle&&same&&l?.release_pose_ready&&(usable||launchMode&&l.ready)&&a.workspace&&
     l.library?.key===a.workspace.key&&l.jaw_settings&&!l.jaw_settings.error&&slotNames.length;
   allow('pickup',launchCanStart,'取机',api,rec('overviewPickup',true,{name:slotNames.length===1?slot:null}));
-  allow('launch',same&&launchMode&&l.overview&&l.ready&&l.phase==='waiting'&&l.cycle&&!l.running,
+  allow('launch',same&&launchMode&&l.overview&&l.ready&&l.release_pose_ready&&l.phase==='waiting'&&l.cycle&&!l.running,
     '释放',api,rec('releaseHome',true,{cycle:l?.cycle}));
   allow('track',usable&&flow&&a.level_available&&a.home_available,'开始跟踪','/api/arm/start');
   allow('grasp',track&&active&&a.gripper_ready&&a.exact_reachable&&a.yaw_ok&&!a.grabbing&&!a.close_confirmed&&!a.motion_paused,
     '手动抓取','/api/arm/grasp');
   allow('release',track&&a.gripper_release_ready,'快速松开','/api/arm/release');
-  allow('powerOff',track&&recovery&&r.can_power_off&&a.grip?.position_ok&&a.grip.cycle===r.grip?.cycle&&!r.child_power_off,r?.child_power_off?'已允许断电':'已夹稳，断电',api,rec('childPowerOff',false,{grip_cycle:r?.grip?.cycle}));
+  allow('powerOff',track&&recovery&&r.can_power_off&&a.grip?.position_ok&&a.grip.cycle&&a.grip.cycle===r.grip?.cycle&&!r.child_power_off,r?.child_power_off?'已允许断电':'子机断电',api,rec('childPowerOff',false,{grip_cycle:r?.grip?.cycle}));
   allow('recover',track&&recovery&&r.can_recover&&r.semi_path,'回收',api,rec('recover',false,{name:r?.semi_path}));
   allow('cameraBtn',off&&!!s,s?.running?'停用':'启动相机','/api/camera/'+(s?.running?'stop':'start'));
-  allow('halt',mayStop,cancel?'停止下发':teaching?'退出控制':'停止发送',cancel?api:'/api/arm/stop',cancel?rec('cancel',true):{},true);
-  allow('emergency',a?.enabled&&a.level_available&&a.home_available&&!teaching&&!r?.launch_active&&!a.emergency,'急停 · 开爪回原点','/api/arm/emergency',{},true);
+  allow('emergency',canBrake,'急停',brakeIsHold?'/api/arm/stop':'/api/arm/emergency',{},true);
+  allow('reset',resetReady&&same,'解除急停','/api/arm/stop');
   actions=next;
   if($('slots').open&&(!next.has('pickup')||currentTask))$('slots').close();
-  const phase={connecting:'核对舵机',picking:'正在取机',waiting:'等待释放',opening:'开爪回程',returning:'正在收回',ready:'等待放飞'};
+  const phase={connecting:'核对舵机',picking:'正在取机',waiting:'等待释放',opening:'开爪后延时中',returning:'正在收回',ready:'等待放飞'};
   const post={extending:'抓取伸出',holding:'夹持停留',returning:'回程中',done:'回程已下发',recovery:'回收控制'};
   const issue=a?.serial_error||a?.import_error||a?.gripper_error||l?.delay_warning;
   const task=!state?'状态同步':a.emergency?'急停锁定':a.motion_paused?'保护暂停':taking?(phase[l.phase]||'轨迹执行中'):
@@ -428,20 +447,22 @@ function buttons(s,a,r,l,armMode,flow,active){
     taking?(!l.overview&&l.phase!=='idle'?'请在子机释放页继续原流程':l.phase==='waiting'?'保持夹紧，请目视确认夹持、就位和回程净空后释放':l.message):
     teaching?'示教中，请使用原控制页或退出控制':calibration?.running?'标定服务已启用，取机和跟踪暂停':
     !port?'机械臂串口不可用':r.can_recover?(a.grip?.message||'等待 J6 回读'):
+    !a.enabled&&!l?.release_pose_ready?'取机前请在子机释放页采集释放后姿态':
     !a.enabled?(s?.running?'取机会执行轨迹，开始跟踪会先回原点':'相机已停止，取机可独立使用'):a.message);
   let tone=issue?'bad':'';
   if(feedback&&feedback.until>now()&&!issue){msg=feedback.msg;tone=feedback.tone;}
   if(currentTask){msg='正在请求'+currentTask.name+'…';tone='warn';}
-  if(a?.emergency){msg=a.message+(a.gripper_error||'');tone='bad';}
+  if(r?.can_power_off&&track&&!r.child_power_off&&!issue&&!currentTask)msg='请目视确认夹稳，再点右侧子机断电';
+  if(a?.emergency){msg=resetReady?'已发送原点指令，确认停稳后点左侧解除急停':a.message;msg+=a.gripper_error||'';tone='bad';}
   if(a?.grip?.log_error)msg+=' · 日志写入异常';
   if(r?.can_recover&&!r?.can_power_off&&!r?.child_power_off&&!tone)tone='warn';
   text('info',msg,tone);
   const hint=slot+' · 立即执行已保存轨迹，结束后保持夹紧';
   if($('pickup').title!==hint)$('pickup').title=hint;
 }
-$('launch').title='立即快速开爪，按板卡默认延时回原点。主页流程不发送就位信号。';
+$('launch').title='立即开爪，按板卡默认延时移至示教的释放后姿态。请先确认路径净空。';
 $('track').title='开始时五轴直接回标定原点，请确保路径无障碍';
-$('halt').title='停止继续下发，保持最后目标和扭矩状态';
+
 function sync(){
   version++;
   for(const fn of Object.values(tasks))fn();
@@ -452,13 +473,19 @@ async function perform(action){
   if(id==='powerOff')action.data.visual_confirmed=true; // “已夹稳，断电”即本轮人工确认
   currentTask=action;version++;const own=++rev;render();
   try{
-    await request(action.url,action.data,12000);
+    const reply=await request(action.url,action.data,12000);
     if(own!==rev)return;
+    // Use the command acknowledgement immediately, without waiting for the next poll.
+    if(action.url.startsWith('/api/arm/')&&action.url!==api&&typeof reply.enabled==='boolean')
+      store.arm={data:reply,time:now()};
+    if(action.url===api&&typeof reply.teaching==='boolean'&&store.pair){
+      store.pair.data[action.data.launch?1:0]=reply;
+    }
     const notes={
-      pickup:'已请求取机，请观察夹持和到位情况',launch:'已请求开爪和回原点，请确认子机脱离',
+      pickup:'已请求取机，请观察夹持和到位情况',launch:'已请求开爪，延时后移至释放后姿态，请确认子机脱离',
       track:'跟踪已启动，五轴将先回原点',release:'已确认松开指令，请检查实际开度',
-      powerOff:'已允许子机断电',halt:'已停止下发，保持最后目标',
-      emergency:'已请求急停开爪并回原点',grasp:'已请求精确抓取，请确认实际夹持情况',recover:'已请求执行回收轨迹'
+      powerOff:'已允许子机断电',reset:'已解除急停，系统待机',
+      emergency:action.url==='/api/arm/stop'?'已停止后续指令，保持最后目标和夹爪状态':'已请求急停开爪并回原点',grasp:'已请求精确抓取，请确认实际夹持情况',recover:'已请求执行回收轨迹'
     };
     feedback={msg:notes[id]||action.name+'指令已确认',tone:'good',until:now()+1600};
   }catch(e){
@@ -466,7 +493,7 @@ async function perform(action){
     feedback={msg:e.name==='TimeoutError'||e instanceof TypeError?'操作结果未确认，请检查实机与连接':e.message,tone:'bad',until:now()+7500};
   }finally{
     if(own===rev){
-      currentTask=null;delete store.pair;sync();queue();
+      currentTask=null;sync();queue();
     }
   }
 }

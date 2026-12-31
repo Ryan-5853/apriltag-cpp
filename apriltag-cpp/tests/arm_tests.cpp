@@ -161,6 +161,30 @@ int main(int argc,char** argv) {
             const auto same=table.query(center,{},{},ArmPoint(0.,0.,0.));
             require(same.target_camera && cv::norm(*same.target_camera-center)<1e-9,"Zero offset");
             require(!table.query(center,{},{},ArmPoint(50.,0.,0.)).target_camera,"Below minimum radius");
+            // Vary height on a tilted camera and check the inverse in aligned axes.
+            for (double angle:{-90.,-2.,0.,2.,90.}) {
+                const double a=angle*CV_PI/180.;
+                for (double z:{-150.,0.,120.,220.,320.}) {
+                    const auto tag=center+rotation.t()*ArmPoint(350.*std::cos(a),350.*std::sin(a),z);
+                    const auto result=table.query(tag,{},{},ArmPoint(130.,angle,-60.));
+                    const auto desired=center+rotation.t()*ArmPoint(220.,0.,z+60.);
+                    require(result.target_camera && cv::norm(*result.target_camera-desired)<1e-6,
+                            "XY radial distance, yaw or independent Z failed");
+                }
+            }
+            for (double x:{0.,50.,129.}) {
+                const auto high=center+rotation.t()*ArmPoint(x,0.,800.);
+                require(!table.query(high,{},{},ArmPoint(130.,2.,-60.)).target_camera,
+                        "Height must not make a short XY radius valid");
+            }
+            const auto atLimit=center+rotation.t()*ArmPoint(130.,0.,300.);
+            const auto atAxis=table.query(atLimit,{},{},ArmPoint(130.,2.,60.));
+            require(atAxis.target_camera && cv::norm(*atAxis.target_camera-center-rotation.t()*ArmPoint(0.,0.,240.))<1e-6,
+                    "XY equality or positive Z failed");
+            const auto zOnly=table.query(center,{},{},ArmPoint(0.,22.,-60.));
+            require(zOnly.target_camera && cv::norm(*zOnly.target_camera-center-rotation.t()*ArmPoint(0.,0.,60.))<1e-6,
+                    "Zero horizontal radius with no extension");
+            std::cout<<"XY, yaw and independent Z tests passed\n";
             std::cout<<"Aircraft offset tests passed\n";
         }
         if (argc==5&&std::string(argv[1])=="--pty")

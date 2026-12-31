@@ -225,6 +225,8 @@ class StaticSpatial(MocapMotion):
                 if not origin and action != 'origin':
                     raise ValueError('请先采集当前机械臂的原点')
                 if origin:
+                    if action == 'origin' and (self.data.get('mocap_origin') or {}).get('multipoint'):
+                        raise ValueError('多点对齐已生效，请在二维平面中重新采点或恢复上次对齐')
                     # The archived signature defines the scan grid and the physical motion envelope.
                     if not self.arm.matches_reference(origin['signature']):
                         raise ValueError('当前舵机配置与已保存的原点记录不一致')
@@ -396,8 +398,12 @@ class StaticSpatial(MocapMotion):
                     self.progress = '已采集原点及底座 yaw、腕旋转、夹爪位置'
                 else:
                     self.progress = '正在等待新动捕原点稳定'
-                    _, frame = self.stable_pose(size=8, average=True)
+                    ticks, frame = self.stable_pose(size=8, average=True)
                     self.check()
+                    if self.data['complete'] and any(abs(a-b) > FIXED_TOLERANCE for a,b in
+                                                     zip(ticks[:4], home_ticks(self.data)[:4])):
+                        raise ValueError('前四轴未回到保存的关节原点，已取消单点更新。也可使用二维多点对齐')
+                    frame = dict(frame, readback_ticks=ticks)
                     if marker_changed:
                         self.save(dict(self.data, mocap_origin=frame, mocap_level=None))
                         self.progress = '已更新刚体安装参考，请重新采集水平参考'

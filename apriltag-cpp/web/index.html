@@ -71,6 +71,11 @@
       <p class="hint">普通姿态步骤保持夹爪状态，不自动调平，也不检查笛卡尔高度或避障。先空载、低风险试跑。停止下发会保留最后目标，不会卸力或开爪。手动模式停止后需重新启动。示教期间不使用开爪回原点急停，请备好硬件急停。</p>
       <p>五轴按原始 ticks 采样和回放，仅检查舵机硬限位。“回到标定范围”仅在手动点击时执行。停止示教会退出控制，不改变扭矩。停止下发只取消当前动作。读数为最近一次采样。</p>
         <div class="arm-import"><button id="rcTeach">进入示教</button><button id="rcRelax">空载卸力</button><button id="rcRead">读取五轴</button><button id="rcLock">锁定五轴</button><button id="rcRecenter" disabled>回到标定范围</button></div>
+        <div id="rcMismatch" role="alert" hidden>
+          <strong>工作流已更换，旧姿态和轨迹只读，不能回放。</strong>
+          进入示教后仍可读取、锁定、空载卸力和微调五轴。要采集新姿态，请先停止控制，再备份并新建空库。未保存的轨迹草稿会清空。
+          <button id="rcNewLibrary" type="button" disabled>备份旧库并新建空库</button>
+        </div>
         <div id="rcFeedback" role="status"></div>
         <div class="arm-import"><strong>J6 夹爪</strong><button id="rcOpen">张开</button><button id="rcClose">夹紧</button><button id="rcJawRead">读取夹爪</button><span id="rcJawState" role="status"></span></div>
         <p class="hint">待机或示教时点击即执行。夹爪独立上力，五轴扭矩不变。张开前请托稳负载。</p>
@@ -171,6 +176,11 @@
       <p>停止跟踪和机械臂标定，进入释放控制。每个槽位对应一条已保存的取机轨迹，不需要相机。</p>
       <div class="arm-import"><button id="lfTeach">进入释放控制</button><button id="lfCancel" class="stop-action">停止下发</button><button id="lfStop">退出控制</button></div>
       <p id="lfState" role="status"></p><p id="lfNote" role="alert"></p>
+      <h3>释放后姿态 · 运行总览和演示页</h3>
+      <div class="arm-import"><button type="button" id="lfCaptureReleasePose" disabled>采集释放后姿态</button>
+        <strong id="lfReleasePose" role="status">等待读取</strong></div>
+      <p class="hint">进入释放控制后，在下方“释放示教与槽位轨迹”中调整空载机械臂。托稳并停稳后采集 J1–J5 实测位置，采集不会驱动机械臂。所有槽位共用这个姿态。请先空载检查从各放飞点到该姿态的整段路径。</p>
+      <h3>三步放飞 · 使用独立的固定收回点</h3>
       <div class="arm-import"><label>槽位<select id="lfSlot"></select></label><button disabled id="lfPickup">1　抓取</button>
       <button disabled id="lfPositioned">2　确认机械臂就位</button><button disabled class="stop-action" id="lfFly">3　子机已就绪，立即开爪并收回</button></div>
       <p id="lfRoute" class="hint"></p>
@@ -196,16 +206,17 @@
       </div>
       <div class="arm-import">
         <label>取机轨迹<select id="overviewSlot" disabled></select></label>
-        <label class="delayField">开爪后回程延时（ms）<input type="number" id="overviewDelay" min="0" max="5000" step="1" required disabled></label>
+        <label class="delayField">开爪后移动延时（ms）<input type="number" id="overviewDelay" min="0" max="5000" step="1" required disabled></label>
         <button type="button" class="secondary" id="overviewSaveDelay" disabled>保存为默认</button>
         <button type="button" id="overviewPickup" disabled>取机</button>
         <button type="button" id="overviewRelease" disabled>释放</button>
         <button type="button" id="overviewCancel" class="stop-action" disabled>停止下发</button>
       </div>
       <p id="overviewDelayNote" class="hint"></p>
+      <p><strong id="overviewReleasePose" role="status">等待读取释放后姿态</strong>　<a href="#launch" data-tab-link>前往子机释放页示教</a></p>
       <p id="overviewLaunchStatus" role="status"></p>
       <p id="overviewLaunchError" role="alert"></p>
-      <p class="hint">取机后保持夹紧。确认子机已就绪、路径无障碍，再点释放。开爪指令发出后按输入值延时，随后五轴直接回标定原点，不等待夹爪张开到位。此处不发送就位信号，需要通知子机时请使用<a href="#launch" data-tab-link>子机释放</a>流程。</p>
+      <p class="hint">确认子机已就绪、整段路径无障碍，再点释放。开爪指令发出后按输入值延时，五轴直接移至释放后姿态并停留，不再自动回原点。系统不检测子机是否脱离，也不自动避障。需要就位信号时请使用<a href="#launch" data-tab-link>三步放飞流程</a>。</p>
     </section>
     <section class="panel arm-panel" aria-labelledby="arm-title">
       <div class="sectionhead">
@@ -264,7 +275,7 @@
             </div>
             <p id="armWorkflow" class="hint">尚未导入工作流</p>
             <p class="hint">精确点沿用臂端到飞机的标定。跟踪时从精确点向旋转中心水平退让，可叠加左右和高度偏移。抓取时撤销这三项偏移并收紧夹爪。</p>
-            <p class="hint">自动抓取要求精确点可达，且水平和垂直速度、yaw 误差、Tag 相对悬停目标的 X 和 Y 偏差均须连续达标。任一轴超限即重新计时。手动抓取也须满足 yaw 门限。每次启动最多自动抓取一次，抓取后停止跟随，下一轮请停止并重新启动。开始前请确认夹爪已张开。</p>
+            <p class="hint">每次开始跟踪都会清零连续达标时间。首条跟随指令发出后进入启动保护期，机械臂正常跟随，自动抓取暂停。保护结束后，精确点可达且水平和垂直速度、yaw 误差、Tag 相对悬停目标的 X 和 Y 偏差均连续达标，才会自动抓取。任一轴超限即重新计时。手动抓取仍须满足 yaw 门限。每次启动最多自动抓取一次。开始前请确认夹爪已张开。</p>
             <p class="hint">yaw 以标定水平面 +X 为零，俯视顺时针为正。机械臂方向从扇形圆心指向目标 Tag。校准时停止追踪，将飞机水平放置、机头沿半径朝外，安装补偿填入原补偿减去当前误差（折回 ±180°）。保存后确认误差接近 0°。</p>
             <form id="armForm">
               <fieldset class="arm-fields" disabled>
@@ -278,6 +289,7 @@
                 <label>机头安装补偿 / °<input name="yaw_offset_deg" type="number" min="-180" max="180" step="any" required></label>
                 <label>yaw 误差上限 / °<input name="yaw_tolerance_deg" type="number" min="0" max="180" step="any" required></label>
                 <label>自动抓取 X、Y 各轴容差 / ±mm<input name="xy_tolerance_mm" type="number" min="0" max="10000" step="1" required></label>
+                <label>自动抓取启动死区 / ms<input name="auto_grasp_guard_ms" type="number" min="0" max="10000" step="1" required><small>从首次跟随起算，0 关闭。死区内不累计达标时间。</small></label>
                 <label>连续达标 / ms<input name="stable_ms" type="number" min="0" max="5000" step="1" required></label>
                 <label>J6 夹紧容差 / ticks<input name="grip_tolerance_ticks" type="number" min="0" max="500" step="1" required><small>实测位置须连续 3 次在夹紧目标 ± 容差内。空夹也可能达标，断电前务必目视确认已夹稳。</small></label>
                 <label>抓取速度 / ticks/s<input name="grasp_speed" type="number" min="100" max="2400" step="1" required></label>
@@ -290,7 +302,7 @@
                 <label>加速度<input name="acceleration" type="number" min="1" max="254" step="1" required></label>
                 <label>最大帧龄 / ms<input name="max_age_ms" type="number" min="10" max="250" step="1" required></label>
                 <label>最小决策裕量<input name="min_margin" type="number" min="0" max="255" step="1" required></label>
-                <label>臂端到飞机 · 外伸 mm<input name="extension_mm" type="number" min="0" step="any" required></label>
+                <label>臂端到飞机 · XY 水平外伸 mm<input name="extension_mm" type="number" min="0" step="any" required></label>
                 <label>俯视左正右负 °<input name="extension_deg" type="number" min="-180" max="180" step="any" required></label>
                 <label>Z 上正下负 mm<input name="extension_z_mm" type="number" step="any" required></label>
                 <button class="secondary" type="submit">保存参数</button>
@@ -497,7 +509,7 @@
 <script src="/static/settings.js?v=launch1224"></script>
 <script src="/static/app.js?v=launch1224"></script>
 <script src="/static/performance.js?v=workspace1"></script>
-<script src="/static/arm.js?v=j6pos1"></script>
-<script src="/static/recovery.js?v=j6click2"></script><script src="/static/servo-health.js?v=2"></script><script src="/static/arm-calibration.js"></script>
+<script src="/static/arm.js?v=guard1"></script>
+<script src="/static/recovery.js?v=releasepose1"></script><script src="/static/servo-health.js?v=2"></script><script src="/static/arm-calibration.js"></script>
 </body>
 </html>

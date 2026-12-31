@@ -18,13 +18,13 @@ function setupTrajectoryEditor(launch) {
     const changed=input.valueAsNumber!==s.release_delay_ms;
     input.disabled=!(idle||waiting);
     save.disabled=input.disabled||!valid||(!changed&&!s.delay_warning);
-    overview('Release').disabled=!waiting||!valid;
+    overview('Release').disabled=!waiting||!valid||!s.release_pose_ready;
     const note=overview('DelayNote');
     note.dataset.invalid=String(!valid||!!s.delay_warning);
     note.textContent=!valid?'请输入 0–5000 的整数毫秒值。':
       (s.delay_warning||'默认 '+s.release_delay_ms+' ms')+
       (changed?' · 本次使用 '+input.value+' ms':'')+
-      '　回程跟随追踪设置 · 最大速度 '+s.home_speed+' ticks/s · 加速度 '+s.home_acceleration;
+      '　移至释放后姿态 · 最大速度 '+s.home_speed+' ticks/s · 加速度 '+s.home_acceleration;
   }
   function showOverview(s,labels){
     const idle=s.phase==='idle'&&!s.running;
@@ -33,7 +33,11 @@ function setupTrajectoryEditor(launch) {
     const slot=overview('Slot');
     slot.value=el('Slot').value;
     slot.disabled=!idle||!available;
-    overview('Pickup').disabled=!idle||!available||!slot.value;
+    overview('Pickup').disabled=!idle||!available||!slot.value||!s.release_pose_ready;
+    const pose=s.release_pose_ready?'释放后姿态 · '+s.library.release_pose.map((q,i)=>'J'+(i+1)+' '+q).join(' / ')+' ticks':
+      s.library_mismatch?'释放姿态库与当前工作流不匹配':'请先采集有效的释放后姿态，才能在总览或演示页取机';
+    el('ReleasePose').textContent=overview('ReleasePose').textContent=pose;
+    el('CaptureReleasePose').disabled=!idle||!s.ready||!s.teaching||s.library_mismatch;
     launchState=s;
     refreshDelay();
     overview('Cancel').disabled=!s.teaching;
@@ -42,8 +46,9 @@ function setupTrajectoryEditor(launch) {
     overview('LaunchStatus').textContent=other?'请先停止跟踪或退出示教':
       !slot.value?'请在子机释放页保存取机轨迹':
       !s.overview&&s.phase!=='idle'?'请在子机释放页继续当前流程':
+      !s.release_pose_ready?'等待示教释放后姿态':
       s.phase==='waiting'?'取机轨迹已下发，保持夹紧。请目视确认夹持和就位后再释放。':
-      s.phase==='returning'?'已开爪，正在回标定原点':
+      s.phase==='returning'?'已开爪，正在收回':
       s.phase==='idle'&&s.message==='待机'?'已选择 '+slot.value+'，点击取机将立即执行轨迹。':s.message;
   }
   if(launch){
@@ -64,7 +69,7 @@ function setupTrajectoryEditor(launch) {
   }
   const el = key => document.getElementById(prefix+key);
   const point = () => el('Point').value, path = () => el('Path').value;
-  let activePath='',db, rows=[], busy=false, serial=0;
+  let activePath='',db, rows=[], busy=false, serial=0, mismatch=false, workspace=null;
   const note = msg => el('Note').textContent=msg;
   const eventName={wait:'等待',release:'释放夹爪',clamp:'夹紧夹爪'};
   const motionDefaults = r => r.event ? {speed:2400,acceleration:254} : {speed:300,acceleration:10};
@@ -96,7 +101,14 @@ function setupTrajectoryEditor(launch) {
     emergency.textContent=emergency.disabled?"示教中 · 请用停止下发":"急停 · 开爪并回原点";
     }
     limits=s.limits||[];
+    mismatch=!!s.library_mismatch;
+    workspace=s.workspace_key;
+    el('Mismatch').hidden=!mismatch;
+    el('NewLibrary').disabled=!mismatch||s.enabled||s.running||s.phase!=='idle';
     if(JSON.stringify(db)!==JSON.stringify(s.library)) {
+      if(db?.key && db.key!==s.library.key){
+        rows=[];history.length=0;dirty=false;el('Title').value='';
+      }
       db=s.library;
       options('EditorPoint',db.points);options('Point',db.points);options('Path',db.paths);
       if(launch){
@@ -115,7 +127,7 @@ function setupTrajectoryEditor(launch) {
     if(launch){
       cycle=s.cycle;
       const idle=s.phase==='idle', live=s.ready&&s.teaching;
-      const labels={idle:'待机',connecting:'核对舵机',opening:'回程延时中',picking:'取机中',waiting:'等待目视确认',ready:'就位信号已发送',returning:'收回中'};
+      const labels={idle:'待机',connecting:'核对舵机',opening:'开爪后延时中',picking:'取机中',waiting:'等待目视确认',ready:'就位信号已发送',returning:'收回中'};
       if(s.slot)el('Slot').value=s.slot;
       showOverview(s,labels);
       el('Slot').disabled=!idle;
@@ -161,13 +173,18 @@ function setupTrajectoryEditor(launch) {
     const teach=s.ready&&s.teaching&&!s.running;
     for(const b of document.querySelectorAll('#rcAxes button,#rcRelax,#rcLock,#rcRecenter,#rcRead,#rcEmpty,#rcLoaded,#rcLocate'.replaceAll('#rc','#'+prefix))) b.disabled=!teach;
     if(!launch)el('Cancel').disabled=!s.enabled;
-    if(!point()) el('Loaded').disabled=el('Locate').disabled=true;
+    if(!point()||mismatch) el('Loaded').disabled=el('Locate').disabled=true;
+    el('Empty').disabled=!teach||mismatch;
+    el('Delete').disabled=mismatch||!point();
+    el('Drop').disabled=el('Edit').disabled=mismatch||!path();
+    el('SaveBottom').disabled=el('Save').disabled=mismatch||!rows.length;
+    if(launch&&mismatch) el('SetPark').disabled=el('Pickup').disabled=overview('Pickup').disabled=true;
     const relaxed=s.torque?.some(t=>t!==1);
     if(relaxed){
       for(const b of document.querySelectorAll('#rcAxes button,#rcLoaded,#rcLocate,#rcRecenter'.replaceAll('#rc','#'+prefix))) b.disabled=true;
     }
-    const playable=teach||s.ready&&!s.running&&db.mode==='semi';
-    el('Go').disabled=!!relaxed||!playable;
+    const playable=!mismatch&&(teach||s.ready&&!s.running&&db.mode==='semi');
+    el('Go').disabled=!!relaxed||!playable||!point();
     el('Run').disabled=!playable||!path()||!!relaxed&&db.paths[path()]?.some(r=>!r.event);
     el('Teach').disabled=s.enabled;
     if(!launch)el('SaveMode').disabled=s.enabled&&!teach;
@@ -244,7 +261,7 @@ function setupTrajectoryEditor(launch) {
     el('Footer').hidden=!rows.length;
     el('BottomStatus').textContent=el('Summary').textContent;
     el('UndoBottom').disabled=el('Undo').disabled=!history.length;
-    el('Save').disabled=!rows.length;
+    el('SaveBottom').disabled=el('Save').disabled=mismatch||!rows.length;
     const pos=el('Insert').value;
     el('Insert').replaceChildren(new Option('末尾','end'),...rows.map((r,i)=>new Option('第 '+(i+1)+' 步前 · '+fmt(r),String(i))));
     if(pos&&Number(pos)<rows.length)el('Insert').value=pos;
@@ -413,6 +430,8 @@ function setupTrajectoryEditor(launch) {
     Relax:()=>send('relax',{unloaded:true},'确认已空载并托稳机械臂？五轴将失去支撑力。'),
     Recenter:()=>send('recenter'),
     Lock:()=>send('lock'), Read:()=>send('read'),
+    NewLibrary:()=>send('newLibrary',{previous:db.key,workspace},
+      '备份旧姿态库并为当前工作流新建空库？未保存的草稿将清空，回程模式恢复默认。'),
     Empty:()=>send('empty',{name:el('Name').value.trim()}),
     Loaded:async()=>{
       const name=point(),p=db.points[name];
@@ -441,6 +460,9 @@ function setupTrajectoryEditor(launch) {
   };
   if(launch){
     delete actions.ChildPowerOff;delete actions.Recover;delete actions.SaveMode;
+    actions.CaptureReleasePose=()=>send('captureReleasePose',{},db.release_pose?
+      '用当前五轴实测位置覆盖所有槽位共用的释放后姿态？请确认机械臂已空载并停稳。':
+      '确认机械臂已空载并停稳，采集当前五轴实测位置作为释放后姿态？');
     actions.SetPark=()=>send('park',{name:el('Park').value});
     actions.Pickup=()=>send('pickup',{name:el('Slot').value});
     actions.Positioned=()=>send('positioned',{cycle});

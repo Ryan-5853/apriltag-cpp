@@ -132,6 +132,15 @@ class AlignmentTests(unittest.TestCase):
         np.testing.assert_allclose(aircraft.target(aircraft.center,[0,0,0]),aircraft.center)
         with self.assertRaises(ValueError):
             aircraft.target(camera([10,0,0]), [20,0,0])
+        for angle in (-90, -2, 0, 2, 90):
+            for z in (-150, 0, 120, 220, 320):
+                tag = camera(Rotation.from_euler('z', angle, degrees=True).apply([350, 0, z]))
+                np.testing.assert_allclose(aircraft.target(tag, [130, angle, -60]), camera([220, 0, z+60]))
+        for x in (0, 50, 129):
+            with self.assertRaises(ValueError):
+                aircraft.target(camera([x, 0, 800]), [130, 2, -60])
+        np.testing.assert_allclose(aircraft.target(camera([130,0,300]), [130,2,60]), camera([0,0,240]))
+        np.testing.assert_allclose(aircraft.target(aircraft.center, [0,22,-60]), camera([0,0,60]))
 
     def test_manual_end_keeps_original_reference_and_checks_drift(self):
         ref = dict(origin=dict(fixed_ticks=[1023, 2037, 2529]))

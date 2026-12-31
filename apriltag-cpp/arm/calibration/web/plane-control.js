@@ -423,6 +423,65 @@
     }
   }
 
+  let registering = false;
+  function registrationView() {
+    const reg = state.registration;
+    if (!reg) return;
+    const n = reg.uv.length;
+    const disabled = registering || reg.busy || operation || collecting() || (state.active && !lease);
+    const cap = get('reg-capture');
+    cap.disabled = disabled || !lease || !state.applied || n >= 7 || Boolean(pointer != null || queued || sending);
+    cap.textContent = reg.busy ? '采集中，请保持静止' : n < 5 ? '采集拟合点 ' + (n+1) + '/5' :
+      n < 7 ? '采集验证点 ' + (n-4) + '/2' : '七点已采集';
+    get('reg-undo').disabled = get('reg-reset').disabled = disabled || !n;
+    get('reg-apply').disabled = disabled || state.active || !state.session || !reg.report?.passed;
+    get('reg-restore').disabled = disabled || state.active || !state.session || !reg.can_restore || Boolean(n);
+    const msg = [reg.saved ? '当前使用多点对齐' : '当前使用原对齐', '本轮 ' + n + '/7'];
+    if (view) reg.uv.forEach((point, i) => {
+      const [x, y] = view.pixel(point);
+      drawPoint(point, i < 5 ? '#c8b5ff' : '#ffdf82', 11);
+      ctx.save();
+      ctx.font = 'bold 15px sans-serif';
+      ctx.fillStyle = '#101923';
+      ctx.textAlign = 'center';
+      ctx.fillText(String(i+1),x,y+5);
+      ctx.restore();
+    });
+    const report = reg.report ?? (!n ? reg.saved : null);
+    if (report) {
+      msg.push('拟合 RMS ' + report.rms_mm.toFixed(1) + ' mm', '旋转 ' + report.rotation_deg.toFixed(1) + '°');
+      if (report.errors_mm.length > 5) msg.push('验证最大误差 ' + report.check_mm.toFixed(1) + ' mm');
+      msg.push('各点误差（mm）' + report.errors_mm.map(x=>x.toFixed(1)).join(' / '));
+      if (reg.report?.passed) msg.push(state.active ? '验证通过，请先点「停止并保持」' : '验证通过，可应用对齐');
+    }
+    if (reg.report) msg.push('要求 RMS ≤ 5 mm，各点 ≤ 8 mm，姿态偏差 ≤ 6°（实测 ' + report.angle_deg.toFixed(1) + '°）');
+    get('reg-status').textContent = msg.join(' · ');
+    get('reg-warning').textContent = reg.error;
+    get('reg-warning').hidden = !reg.error;
+  }
+  for (const op of ['capture','undo','reset','apply','restore']) {
+    get('reg-' + op).onclick = async () => {
+      if (registering || !state.registration) return;
+      if (op === 'apply' && !confirm('保存本轮坐标变换和水平参考？保留二维模型，可恢复上次对齐。')) return;
+      if (op === 'restore' && !confirm('恢复上次变换和水平参考？当前对齐将被替换。')) return;
+      if (op === 'reset' && !confirm('清空本轮采点？已保存的对齐不会改变。')) return;
+      registering = true;
+      error = '';
+      render();
+      try {
+        state.registration = await request('plane/register', {
+          session:state.session, ...lease, op, revision:state.registration.revision
+        });
+        await refresh();
+      } catch (exc) {
+        error = exc.message;
+      } finally {
+        registering = false;
+        render();
+      }
+    };
+  }
+
   function render() {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(base, 0, 0);
@@ -433,6 +492,7 @@
       drawPoint(target, '#ffc389', 7, true);
       drawPoint(probe, '#fff178', 7, true);
     }
+    registrationView();
     get('current').textContent = format(actual);
     get('target').textContent = format(probe ?? target);
     const applied = state.applied;

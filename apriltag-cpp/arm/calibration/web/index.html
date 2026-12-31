@@ -101,7 +101,7 @@
           </form>
           <p id="home-info" role="status"></p>
           <p id="origin-info">等待采集原点</p>
-          <p>移动动捕设备或底座后，先回到采样时的六轴原点，停稳后重新采集动捕原点。系统自动补偿平移和旋转，保留水平参考与采样进度。</p>
+          <p>移动底座或重新创建刚体后，使用下方「二维平面标定 → 多点坐标系重新标定」。仅当刚体坐标系未变且已回到采样原点时，才使用单点更新。</p>
           <label class="vision-offset-toggle"><input id="marker-changed" type="checkbox"> 仅更换末端刚体安装位置（只更新平移，需重采水平参考）</label>
           <p>保持腕旋转位置，将末端摆平后采集水平参考。若原点就是水平姿态，可在同一位置采集。<span id="level-info"></span></p>
           <form id="limits-form">
@@ -187,6 +187,22 @@
             <dt>实测 U、V</dt><dd id="plane-control-current">—</dd>
             <dt>已下发肩、肘、腕</dt><dd id="plane-control-command">—</dd>
           </dl>
+          <details id="plane-control-registration" open>
+            <summary><strong>多点坐标系重新标定</strong></summary>
+            <p>确认运动空间安全，低速启用下方拖动控制。在图内选取分散的四角和中心，停稳后逐点采集，再选另外两点验证。按目标点选位，暂时忽略绿色实测点。</p>
+            <p>保持底座和刚体固定，点间隔至少 25 mm。采点只读取数据。停止并保持后才能应用，原二维模型保留。</p>
+            <div class="plane-buttons">
+              <button type="button" id="plane-control-reg-capture" disabled>采集当前点</button>
+              <button type="button" id="plane-control-reg-undo" disabled>撤销末点</button>
+              <button type="button" id="plane-control-reg-reset" disabled>清空本轮</button>
+            </div>
+            <p id="plane-control-reg-status" role="status"></p>
+            <p id="plane-control-reg-warning" role="alert" hidden></p>
+            <div class="plane-buttons">
+              <button type="button" class="primary" id="plane-control-reg-apply" disabled>应用对齐</button>
+              <button type="button" id="plane-control-reg-restore" disabled>恢复上次对齐</button>
+            </div>
+          </details>
           <form id="plane-control-calibration">
             <fieldset id="plane-control-fields" disabled>
               <legend>自动采样</legend>
@@ -428,9 +444,9 @@
           <p id="vision-drag-error" role="alert" hidden></p>
           <h3>飞机 Tag 实时追踪</h3>
           <form id="vision-aircraft">
-            <p>从臂端沿圆心射线外伸，绕竖直轴旋转，再沿 Z 平移至飞机。追踪时反算臂端位置。</p>
+            <p>外伸距离沿水平面径向计算，Yaw 绕竖直轴旋转，Z 高度单独计算。追踪时从飞机 Tag 反算臂端位置。</p>
             <div class="lookup-ticks">
-              <label>外伸 mm<input id="vision-aircraft-length" type="number" min="0" step="any" value="125.84288393071735" required></label>
+              <label>XY 水平外伸 mm<input id="vision-aircraft-length" type="number" min="0" step="any" value="125.84288393071735" required></label>
               <label>俯视左正右负 °<input id="vision-aircraft-angle" type="number" min="-180" max="180" step="any" value="0" required></label>
               <label>Z 上正下负 mm<input id="vision-aircraft-height" type="number" step="any" value="0" required></label>
             </div>
@@ -446,7 +462,7 @@
           </form>
           <dl>
             <dt>旋转中心 · 相机 XYZ</dt><dd id="vision-aircraft-center">—</dd>
-            <dt>外伸 / 旋转 / 高度</dt><dd id="vision-aircraft-offset">—</dd>
+            <dt>水平外伸 / 旋转 / 高度</dt><dd id="vision-aircraft-offset">—</dd>
             <dt>飞机 Tag · 相机 XYZ</dt><dd id="vision-aircraft-position">—</dd>
             <dt>目标 · 相机 XYZ</dt><dd id="vision-aircraft-target">—</dd>
           </dl>

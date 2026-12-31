@@ -13,8 +13,10 @@ constexpr uint64_t Millisecond=1000000,LevelPeriod=20*Millisecond;
 constexpr int MaxSpeed=2400,MaxAcceleration=254,MaxWaypointStep=24;
 constexpr int HomeTolerance=12,ManualSpeed=300,ManualAcceleration=10;
 uint64_t nowNs(){return Millisecond;}
-std::string disk;
-void atomicWrite(std::string,std::string s){disk=s;}
+std::string disk,backup;
+void atomicWrite(std::string path,std::string s){
+    (path.find(".backup-")==std::string::npos?disk:backup)=s;
+}
 std::string readFile(std::string){return disk;}
 int poseDistance(ArmPose a,ArmPose b) {
     int d=0;
@@ -33,7 +35,8 @@ struct Serial {
     int prepared=0;
     json torqueStates(){return json::array({1,1,1,1,1});}
     void prepareAxis(int id,json){q[id-1]=actual[id-1];++prepared;}
-    void relax(int){}
+    int relaxed=0;
+    void relax(int){++relaxed;}
     bool trySend(ArmPose next){if(busy)return false;q=next;return true;}
 };
 #include "recovery.hpp"
@@ -44,6 +47,39 @@ int main() {
     auto send=[&](json req){r.command(req,"key",axes,r.teaching,&bus);};
     auto reject=[&](json req){try{send(req);assert(false);}catch(const std::exception&){}};
     r.teaching=true;r.begin(axes);
+    {
+        Recovery old;Serial sim;
+        old.data["key"]="old";
+        old.data["points"]["P"]={{"empty",sim.actual}};
+        json row={{"point","P"},{"loaded",false},{"wait",0}};
+        old.data["paths"]["A"]=json::array({row});
+        const auto original=old.data;
+        auto call=[&](json req){old.command(req,"new",axes,old.teaching,&sim);};
+        auto denied=[&](json req){try{call(req);assert(false);}catch(const std::runtime_error&){}};
+        denied({{"op","read"}});denied({{"op","lock"}});
+        old.teaching=true;old.begin(axes);
+        try{old.command({{"op","lock"}},"new",axes,true,nullptr);assert(false);}catch(const std::runtime_error&){}
+        call({{"op","read"}});assert(old.actual==sim.actual&&sim.prepared==0);
+        denied({{"op","relax"}});assert(!sim.relaxed);
+        call({{"op","relax"},{"unloaded",true}});assert(sim.relaxed==5);
+        sim.actual[2]=3200;denied({{"op","lock"}});assert(!sim.prepared);
+        sim.actual[2]=1600;call({{"op","lock"}});assert(sim.prepared==5&&sim.q==sim.actual);
+        call({{"op","jog"},{"axis",3},{"delta",5}});assert(sim.q[2]==1605);
+        denied({{"op","jog"},{"axis",3},{"delta",13}});
+        denied({{"op","goto"},{"row",row}});denied({{"op","run"},{"name","A"}});
+        denied({{"op","empty"},{"name","new"}});denied({{"op","loaded"},{"name","P"}});
+        denied({{"op","deletePath"},{"name","A"}});denied({{"op","mode"},{"mode","auto"},{"name","A"}});
+        json fresh={{"op","newLibrary"},{"previous","old"},{"workspace","new"}};
+        denied(fresh);old.reset();
+        denied({{"op","newLibrary"},{"previous","old"},{"workspace","stale"}});
+        assert(!old.running()&&old.data==original&&backup.empty()&&disk.empty());
+        call(fresh);denied(fresh);
+        assert(json::parse(backup)==original&&json::parse(disk)==old.data);
+        assert(old.data["key"]=="new"&&old.data["paths"].empty()&&old.data["points"].empty());
+        old.teaching=true;old.begin(axes);
+        call({{"op","empty"},{"name","new"}});assert(old.data["points"].contains("new"));
+        disk.clear();backup.clear();
+    }
     {
         Recovery live; Serial sim;
         live.teaching=true;
@@ -273,6 +309,32 @@ int main() {
         l.pickup("A",axes,servo);run();confirm("positioned");
         denied([&]{l.confirmLaunch({{"op","fly"},{"cycle",l.cycle}},[]{throw std::runtime_error("serial");});});
         assert(!l.running()&&!ready&&servo.q==target);denied(fly);
+        // Overview uses a separately measured target, never the three-step park.
+        assert(!l.releaseReady("key",axes));
+        denied([&]{l.pickup("A",axes,servo,true);});
+        servo.actual[2]=3101;
+        denied([&]{l.captureReleasePose("key",axes,servo);});
+        servo.actual[2]=1640;
+        denied([&]{l.captureReleasePose("other",axes,servo);});
+        l.captureReleasePose("key",axes,servo);
+        assert(l.releaseReady("key",axes)&&!l.releaseReady("other",axes));
+        assert(l.data.at("park")=="home"&&l.data.at("paths").contains("A"));
+        assert(json::parse(disk).at("release_pose")==servo.actual);
+        l.pickup("A",axes,servo,true);run();
+        assert(l.park==servo.actual&&l.park!=park&&l.overview);
+        denied([&]{l.captureReleasePose("key",axes,servo);});
+        auto open=[&](){++opens;return uint64_t(123);};
+        denied([&]{l.releaseToPose({{"cycle","stale"}},axes,200,open);});
+        l.data["release_pose"][0]=3101;
+        denied([&]{l.releaseToPose({{"cycle",l.cycle}},axes,200,open);});
+        l.data["release_pose"]=park;
+        denied([&]{l.releaseToPose({{"cycle",l.cycle}},axes,200,open);});
+        assert(opens==1);
+        l.data["release_pose"]=servo.actual;
+        l.releaseToPose({{"cycle",l.cycle}},axes,200,open);
+        assert(l.due==123+200*Millisecond&&l.phase=="opening"&&opens==2);
+        denied([&]{l.releaseToPose({{"cycle",l.cycle}},axes,200,open);});
+        l.cancel("stop");assert(!l.overview&&!l.due&&l.phase=="idle"&&opens==2);
     }
     std::cout<<"recovery tests OK\n";
 }

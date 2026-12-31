@@ -152,9 +152,10 @@
     lastSettings = encoded;
     const saved = JSON.stringify(settingsValues()) === JSON.stringify(settings);
     get('sampling-fields').disabled = disabled || !origin;
-    get('capture-origin').disabled = disabled;
+    get('capture-origin').disabled = disabled || Boolean(spatial.mocap_origin?.multipoint);
     get('marker-changed').disabled = disabled || !origin;
-    get('capture-origin').textContent = origin ? '重新采集动捕原点' : '采集当前位置为原点';
+    get('capture-origin').textContent = spatial.mocap_origin?.multipoint ? '多点对齐已启用' :
+      origin ? '重新采集动捕原点' : '采集当前位置为原点';
     get('capture-level').disabled = disabled || !origin;
     const homeKey = JSON.stringify([origin?.timestamp_us, spatial.home_ticks]);
     if (displayedHome !== homeKey) {

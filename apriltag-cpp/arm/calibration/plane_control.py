@@ -9,6 +9,7 @@ import numpy as np
 from serial import SerialTimeoutException
 
 from arm import atomic_json
+from registration import Registration
 from plane_calibration import AutomaticPlaneCalibration, region_settings, read_automatic, saved_summary
 from plane_domain import COVERAGE_VERSION
 from plane_inverse import PlaneInverse, fit_inverse, model_limits, valid_supplement
@@ -52,6 +53,7 @@ class PlaneControl:
         self.motion = self.speed_units = ()
         self.write_warning = None
         self.closed = False
+        self.registration = Registration(self)
         self.worker = threading.Thread(target=self.stream, daemon=True)
         self.worker.start()
 
@@ -162,6 +164,7 @@ class PlaneControl:
             else:
                 patch = self.saved_patch or live_patch
             return dict(model=model, model_error=self.model_error, session=self.arm.session, ready=ready,
+                        registration=self.registration.status(),
                         calibrate_ready=calibrate_ready, calibrating=self.spatial.job == 'calibrate',
                         sparse_sampling=self.spatial.job == 'sparse',
                         automatic_settings=self.spatial.data.get('automatic_settings'),
@@ -177,6 +180,9 @@ class PlaneControl:
                         supplement_progress=self.spatial.progress,
                         supplement_error=self.spatial.error,
                         limits=dict(min=MIN_SPEED, max=MAX_SPEED, default=DEFAULT_SPEED, hz=UPDATE_HZ))
+
+    def register(self, body):
+        return self.registration.command(body)
 
     def calibration_reference(self):
         with self.condition, self.spatial.lock:

@@ -521,17 +521,24 @@ class AircraftTarget:
     def target(self, position, extension=(AIRCRAFT_OFFSET_MM, 0., 0.)):
         length, angle, height = extension
         position = np.asarray(position, dtype=float)
-        if angle or height:
-            rotation = self.workspace.transform.rotation
-            delta = rotation.apply(position - self.center)
-            delta[2] -= height
-            delta = Rotation.from_euler('z', -angle, degrees=True).apply(delta)
-            position = self.center + rotation.inv().apply(delta)
-        toward_center = self.center - position
-        distance = np.linalg.norm(toward_center)
-        if not math.isfinite(distance) or distance < length:
-            raise ValueError('飞机 Tag 到旋转中心的距离小于追踪偏移或坐标无效')
-        return (position + (length / distance) * toward_center).tolist() if length else position.tolist()
+        if (position.shape != (3,) or not np.isfinite(position).all() or np.abs(position).sum() > 1e5
+                or not all(math.isfinite(v) for v in extension) or length < 0):
+            raise ValueError('飞机 Tag 或追踪偏移无效')
+        if not (length or angle or height):
+            return position.tolist()
+        rotation = self.workspace.transform.rotation
+        delta = rotation.apply(position - self.center)
+        radius = math.hypot(delta[0], delta[1])
+        if length:
+            if radius <= 1e-7 or radius + 1e-7 < length:
+                raise ValueError('飞机 Tag 到转轴的水平距离小于 XY 外伸量')
+            delta[:2] *= max(0., 1. - length / radius)
+        delta[2] -= height
+        delta = Rotation.from_euler('z', -angle, degrees=True).apply(delta)
+        target = self.center + rotation.inv().apply(delta)
+        if not np.isfinite(target).all() or np.abs(target).sum() > 1e5:
+            raise ValueError('追踪目标坐标无效')
+        return target.tolist()
 
     def mounting_offset(self, result):
         ticks = result['command_ticks']

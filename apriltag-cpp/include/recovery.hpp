@@ -37,7 +37,27 @@ struct Recovery {
             phase="waiting";message="轨迹已下发，请目视确认夹持和就位";
         } else cancel(phase=="returning"?"收回指令已下发，请检查实际位置":msg);
     }
-    void pickup(const std::string& name,const json& servos,Serial& bus,std::optional<ArmPose> home=std::nullopt) {
+    ArmPose releasePose(const json& servos) const {
+        require(data.contains("release_pose"),"请先在子机释放页采集释放后姿态");
+        return valid(data.at("release_pose"),servos);
+    }
+    bool releaseReady(const json& key,const json& servos) const {
+        if(!data.contains("key")||mismatch(key)||!data.contains("release_pose"))return false;
+        try { releasePose(servos);return true; }
+        catch(const std::exception&){return false;}
+    }
+    void captureReleasePose(const json& key,const json& servos,Serial& bus) {
+        require(teaching&&active&&!running()&&phase=="idle","请在释放示教待机时采集");
+        require(!mismatch(key),"工作流已更换，请先备份并新建释放姿态库");
+        auto db=data;
+        const auto measured=current(bus.homePositions(),servos);
+        db["key"]=key;
+        db["release_pose"]=measured;
+        save(db);
+        actual=measured;
+        message="已保存释放后姿态（J1–J5 实测位置）";
+    }
+    void pickup(const std::string& name,const json& servos,Serial& bus,bool fromOverview=false) {
         auto steps=resolve(data,data.at("paths").at(name),servos);
         bool clamped=false,lift=false;
         for(const auto& row:steps){
@@ -47,7 +67,7 @@ struct Recovery {
             if(clamped&&row.contains("q"))lift=true;
         }
         require(lift,"需要夹紧事件和后续放飞姿态");
-        if(home) park=valid(*home,servos);
+        if(fromOverview) park=releasePose(servos);
         else {
             require(data.contains("park"),"请先设置收回点");
             park=valid(data.at("points").at(data.at("park").get<std::string>()).at("empty"),servos);
@@ -56,15 +76,16 @@ struct Recovery {
         for(int i=0;i<5;i++)require(torque.at(i)==1,"请先锁定五轴");
         current(bus.goals(),servos);
         cancel("开始取机");
-        overview=home.has_value();
+        overview=fromOverview;
         slot=name;cycle=std::to_string(nowNs());phase="picking";queue=std::move(steps);
     }
-    void releaseHome(const json& req,int delayMs,const std::function<uint64_t()>& open) {
+    void releaseToPose(const json& req,const json& servos,int delayMs,const std::function<uint64_t()>& open) {
         require(overview&&phase=="waiting"&&!cycle.empty()&&req.at("cycle")==cycle,
                 "请等待主页取机完成并确认本轮夹持状态");
+        require(park==releasePose(servos),"释放后姿态已改变，未开爪");
         try { due=open()+uint64_t(delayMs)*Millisecond; }
         catch(...) {cancel("开爪指令未确认，已停止回程，请检查夹爪");throw;}
-        phase="opening";message="已下发开爪，回程延时 "+std::to_string(delayMs)+" ms";
+        phase="opening";message="已下发开爪，延时 "+std::to_string(delayMs)+" ms 后移至释放后姿态";
     }
     void confirmLaunch(const json& req,const std::function<void()>& open) {
         require(!overview,"请在运行总览点击释放");
@@ -89,6 +110,9 @@ struct Recovery {
     void load(std::filesystem::path p) {
         path=p;
         if(std::filesystem::exists(path)) data=json::parse(readFile(path.string()));
+    }
+    bool mismatch(const json& key) const {
+        return data.contains("key") && data.at("key")!=key;
     }
     void check(const json& key) const {
         if(custom()) require(data.at("key")==key,"回收姿态库属于其他工作流，请切回默认回程");
@@ -161,7 +185,22 @@ struct Recovery {
             auto db=data;db["mode"]="home";db["auto"]="";
             save(db);return;
         }
-        require(!data.contains("key")||data.at("key")==key,"工作流已更换，请先备份并迁移姿态库");
+        if(op=="newLibrary"){
+            require(!enabled&&!teaching&&!running()&&phase=="idle","请先停止控制");
+            require(mismatch(key)&&req.at("previous")==data.at("key")&&req.at("workspace")==key,
+                    "工作流或姿态库已改变，请刷新页面");
+            const auto backup=path.string()+".backup-"+std::to_string(nowNs());
+            require(!std::filesystem::exists(backup),"备份文件已存在，请重试");
+            atomicWrite(backup,data.dump());
+            auto fresh=Recovery{}.data;
+            fresh["key"]=key;
+            save(fresh);
+            message="已新建姿态库，原库备份至 "+backup;
+            return;
+        }
+        // Live commands use the verified bus and the current workflow's limits only.
+        const bool liveOnly=op=="read"||op=="lock"||op=="relax"||op=="jog"||op=="recenter";
+        require(liveOnly||!mismatch(key),"工作流已更换，旧姿态库只读。请停止控制并备份新建姿态库");
         const bool live=active&&bus;
         if(op=="forward"){
             require(live&&!forwardBlocked&&data.at("mode")=="manual"&&(!running()||expiry),"未进入手动接管");
@@ -247,6 +286,7 @@ struct Recovery {
                 if(op=="jog") return;
             }
         }
+        require(!liveOnly,"实时操作不能修改姿态库");
         auto db=data;
         db["key"]=key;
         auto name=req.value("name","");

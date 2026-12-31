@@ -76,7 +76,10 @@ class MocapMotion:
     def relative_measurement(frame, data):
         basis = LOCAL if data['coordinate_frame'] == 'legacy_rotated_z_180' else None
         origin = active_origin(data)
-        position, rotation = relative_pose(frame['position'], frame['quaternion'], origin, basis=None)
+        tracked = frame['position']
+        if 'tracker_offset_mm' in origin:
+            tracked = np.asarray(tracked) + Rotation.from_quat(frame['quaternion']).apply(origin['tracker_offset_mm'])
+        position, rotation = relative_pose(tracked, frame['quaternion'], origin, basis=None)
         if 'alignment_xyzw' in origin:
             correction = alignment(origin)
             position = correction.apply(position)

@@ -31,12 +31,64 @@ def axis_bounds(record):
     return sorted(record[end]['ticks'] for end in ('left', 'right'))
 
 
+def tracking_home(capture):
+    """Keep the archived geometry intact and use the operator's saved home for motion."""
+    origin = capture['origin']
+    home = capture.get('home_ticks')
+    if home is None:
+        home = [origin['fixed_ticks'][0], *origin['ticks'], *origin['fixed_ticks'][1:]]
+    if not isinstance(home, list) or len(home) != 6:
+        raise ValueError('已保存的六轴关节原点无效')
+    for axis, (tick, record) in enumerate(zip(home, origin['signature']), 1):
+        lo, hi = axis_bounds(record)
+        if type(tick) is not int or not lo <= tick <= hi or not 0 <= tick < 4096:
+            raise ValueError(f'ID {axis} 的关节原点超出已标定范围')
+    return home[:4]
+
+
+def fit_recorded_pitch(samples, home):
+    """Regress the zero intercept in encoder space, independent of the tracker mount."""
+    ticks = np.asarray([row['ticks'] for row in samples], dtype=float)
+    pitch = np.asarray([row['pitch_deg'] for row in samples], dtype=float)
+    if (ticks.shape != (len(samples), 3) or pitch.shape != (len(samples),)
+            or not np.isfinite(ticks).all() or not np.isfinite(pitch).all()
+            or np.any((ticks < 0) | (ticks >= 4096))):
+        raise ValueError('水平采样中存在无效的关节回读或俯仰角')
+    if not pitch.min() < 0 < pitch.max():
+        return None
+    choices = []
+    for signs in product((-1, 1), repeat=2):
+        motion = (ticks - home[1:4]) @ (*signs, 1)
+        centered = motion - motion.mean()
+        span = centered @ centered
+        if span < 1:
+            continue
+        gain = float(centered @ (pitch-pitch.mean()) / span)
+        if not .055 <= abs(gain) <= .14:
+            continue
+        zero = round(home[3] + float(motion.mean() - pitch.mean()/gain))
+        residual = gain * (motion + home[3] - zero) - pitch
+        rms = float(np.sqrt(np.mean(residual**2)))
+        if rms <= 3.:
+            choices.append((rms, signs, zero, abs(gain)))
+    if not choices:
+        return None
+    rms, signs, zero, gain = min(choices)
+    return dict(signs=signs, wrist_zero_ticks=zero, degrees_per_tick=gain, rms_deg=rms)
+
+
 def fit_level_model(capture):
-    """Fit the signed sum of the three parallel pitch joints from the static sweep."""
+    """Use the pitch recorded during the sweep. Later mounts cannot reconstruct it."""
     samples = capture['samples']
     if len(samples) < 12:
         return None
     origin = capture['origin']
+    home = tracking_home(capture)
+    if all(row.get('pitch_deg') is not None for row in samples):
+        measured = fit_recorded_pitch(samples, home)
+        if measured is not None:
+            return measured
+    # Legacy captures may have only relative quaternions.
     reference = Rotation.from_quat(capture['level']['quaternion'])
     base = Rotation.from_quat(origin['quaternion'])
     rotations = Rotation.from_quat([row['quaternion'] for row in samples])
@@ -66,7 +118,9 @@ def fit_level_model(capture):
     rms, signs, gain = min(candidates)
     if rms > 3.:
         return None
-    return dict(signs=signs, wrist_zero_ticks=round(origin['ticks'][2] - home_pitch / gain),
+    # C++ measures shoulder and elbow offsets from the exported home.
+    shift = sum(sign * (new-old) for sign, new, old in zip(signs, home[1:3], origin['ticks'][:2]))
+    return dict(signs=signs, wrist_zero_ticks=round(origin['ticks'][2] - home_pitch / gain) - shift,
                 degrees_per_tick=abs(gain), rms_deg=rms)
 
 
@@ -486,6 +540,13 @@ def compile_workflow(bundle):
     if (not 2 <= len(yaw['slices']) <= 64 or len(capture['samples']) + len(samples)
             + len((automatic or {}).get('samples', [])) > 3500 or len(record['pairs']) > 256):
         raise ValueError('工作流的切片或样本数量超出支持范围')
+    home = tracking_home(capture)
+    level = fit_level_model(capture)
+    if level is None:
+        raise ValueError('无法拟合末端水平模型，请检查静态俯仰采样覆盖、水平参考及关节原点')
+    low, high = axis_bounds(signature[3])
+    if not low <= level['wrist_zero_ticks'] <= high:
+        raise ValueError('水平原点超出腕部标定范围，请检查关节原点')
     planar = PlaneInverse(plane)
     bounds = np.asarray(plane['domain']['bounds_uv_mm'], dtype=float)
     if (bounds.shape != (2, 2) or not np.all(np.isfinite(bounds)) or np.any(np.abs(bounds) > 3000)
@@ -503,7 +564,7 @@ def compile_workflow(bundle):
                 rotation=workspace.transform.rotation.as_matrix(), origin=workspace.origin,
                 correction=workspace.transform.correction, tag_offset=workspace.tag_offset,
                 viewer_axes=workspace.axes, workspace=workspace.metadata(), center=aircraft.center,
-                aircraft_offset_mm=AIRCRAFT_OFFSET_MM, default_yaw=aircraft.reference['fixed_ticks'][0],
+                aircraft_offset_mm=AIRCRAFT_OFFSET_MM, default_yaw=home[0],
                 pivot=space.pivot, tangent=space.tangent, vertical_scale=space.vertical_scale,
                 reference_uv=space.reference_uv, base_to_planar=space.base_to_planar,
                 yaw=dict(angles=space.angles, offsets=space.offsets, along=space.along, heights=space.height,
@@ -513,8 +574,7 @@ def compile_workflow(bundle):
                            anchors=[(*uv, *ticks) for uv, ticks in planar.anchors.items()]),
                 servo=[dict(axis['servo'], calibrated_limits=axis_bounds(axis)) for axis in signature],
                 fixed_ticks=space.fixed_ticks,
-                home_ticks=[reference['origin']['fixed_ticks'][0], *reference['origin']['ticks']],
-                level_model=fit_level_model(capture),
+                home_ticks=home, level_model=level,
                 gripper_close_ticks=close_tick, gripper_open_ticks=open_tick,
                 mesh=export_pose_table(workspace.feedback_table),
                 base_mesh=export_pose_table(aircraft.base_poses), base_yaw=getattr(aircraft, 'base_yaw', 0.))

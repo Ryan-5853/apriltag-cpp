@@ -158,7 +158,9 @@
     else if (previous?.enabled) text('postFeedback', '');
     text('armState', data.message + (data.remaining_ms ? ' · '+data.remaining_ms+' ms' : ''));
     const mode = data.close_confirmed ? '已下发收紧' : data.grabbing ? '抓取中' :
-      data.auto_armed ? '自动待命' : !data.enabled && data.config.auto_grasp ? '自动 · 未启动' : '手动';
+      data.auto_grasp_guard_waiting ? '自动 · 等待首次跟随' :
+      data.auto_grasp_guard_remaining_ms > 0 ? '启动保护剩余 ' + data.auto_grasp_guard_remaining_ms + ' ms' :
+      data.auto_armed ? '自动待命' : data.config.auto_grasp ? (data.enabled ? '自动 · 暂停' : '自动 · 未启动') : '手动';
     text('armYaw', vector([data.arm_yaw_deg, data.aircraft_yaw_deg]));
     text('armYawError', Number.isFinite(data.yaw_error_deg)
       ? number(data.yaw_error_deg, 2) + ' / ±' + data.config.yaw_tolerance_deg + ' · ' + (data.yaw_ok ? '达标' : '超限')
@@ -204,6 +206,7 @@
 
   async function send(path, body, pending) {
     busy = true;
+    if (path === '/start') text('armMode', '正在启动 / 0 ms');
     const gripperAction = path === '/grasp' || path === '/release';
     graspFeedback = gripperAction ? pending : '';
     actions();

@@ -607,18 +607,25 @@ ArmLookupResult ArmLookup::query(ArmPoint tag,std::optional<int> yaw,std::option
     const auto& d=*data_;
     ArmLookupResult out;
     const auto ext=extension.value_or(ArmPoint(d.standoff,0.,0.));
-    // Undo aircraft height and yaw in the gravity-aligned frame, then retract along the ray.
-    if (ext[1]!=0. || ext[2]!=0.) {
+    // The radial length and yaw belong to the gravity-aligned XY plane.
+    // Keep zero-offset queries exact for already compensated and boundary points.
+    ArmPoint target=tag;
+    if (ext[0]!=0. || ext[1]!=0. || ext[2]!=0.) {
         const auto delta=d.rotation*(tag-d.center);
+        const double radius=std::hypot(delta[0],delta[1]);
+        if (!std::isfinite(radius)||!std::isfinite(ext[0])||ext[0]<0.||
+            (ext[0]>0. && (radius<=Epsilon || radius+Epsilon<ext[0]))) {
+            out.reason="飞机 Tag 到转轴的水平距离小于 XY 外伸量，或坐标无效";return out;
+        }
+        const double scale=ext[0]==0. ? 1. : std::max(0.,1.-ext[0]/radius);
         const double angle=ext[1]*CV_PI/180.,c=std::cos(angle),s=std::sin(angle);
-        tag=d.center+d.rotation.t()*ArmPoint(c*delta[0]+s*delta[1],c*delta[1]-s*delta[0],delta[2]-ext[2]);
+        target=d.center+d.rotation.t()*ArmPoint(scale*(c*delta[0]+s*delta[1]),
+                                               scale*(c*delta[1]-s*delta[0]),delta[2]-ext[2]);
     }
-    const auto toward=d.center-tag;
-    const double distance=cv::norm(toward);
-    if (!std::isfinite(distance)||distance<ext[0]||(std::abs(tag[0])+std::abs(tag[1])+std::abs(tag[2]))>1e5) {
-        out.reason="飞机 Tag 到旋转中心的距离小于追踪偏移，或坐标无效";return out;
+    if (!std::isfinite(cv::norm(target)) || cv::norm(tag,cv::NORM_L1)>1e5 ||
+        cv::norm(target,cv::NORM_L1)>1e5) {
+        out.reason="飞机 Tag 或追踪目标坐标无效";return out;
     }
-    const auto target=ext[0]==0. ? tag : tag+(ext[0]/distance)*toward;
     out.target_camera=target;
     auto metric=target;
     if (!d.correction.is_null()) {

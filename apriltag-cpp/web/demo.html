@@ -5,9 +5,9 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0b1015">
 <title>视觉对接控制台 · AprilTag</title>
-<link rel="stylesheet" href="/static/demo.css?v=2">
+<link rel="stylesheet" href="/static/demo.css?v=thumb1">
 <script defer src="/static/demo-map.js?v=2"></script>
-<script defer src="/static/demo.js?v=j6click2"></script>
+<script defer src="/static/demo.js?v=thumb1"></script>
 <script defer src="/static/demo-record.js?v=2"></script>
 </head>
 <body>
@@ -109,29 +109,29 @@
     </div>
   </section>
 </main>
-<footer class="console">
-  <div class="summary">
-    <div class="runLabel" id="task">系统状态</div>
-    <div id="info" role="status" aria-live="polite">正在同步板卡</div>
-    <div class="route" id="route">等待读取轨迹</div>
-  </div>
+<footer class="console" aria-label="机械臂操作">
   <div class="deck">
-    <div class="group">
-      <button id="pickup" disabled><svg><use href="#up"/></svg><span>取机</span></button>
-      <button id="launch" disabled><svg><use href="#fly"/></svg><span>释放</span></button>
-    </div>
-    <div class="group">
-      <button id="track" class="primary" disabled><svg><use href="#play"/></svg><span>开始跟踪</span></button>
+    <div class="pad left" role="group" aria-label="跟踪控制">
+      <button class="padKey" id="track" disabled><svg><use href="#play"/></svg><span>开始跟踪</span></button>
+      <button class="padKey" id="emergency" disabled hidden><svg><use href="#abort"/></svg><span>急停</span><small id="stopMode">开爪回原点</small></button>
+      <button class="padKey" id="reset" disabled hidden title="确认机械臂已停稳，再解除急停锁定。不会启动跟踪。"><svg><use href="#return"/></svg><span>解除急停</span></button>
       <button id="grasp" disabled><svg><use href="#close"/></svg><span>手动抓取</span></button>
-      <button id="release" disabled><svg><use href="#open"/></svg><span>快速松开</span></button>
     </div>
-    <div class="group">
-      <button id="powerOff" disabled title="目视确认夹稳后单击，立即请求子机断电"><svg><use href="#power"/></svg><span>已夹稳，断电</span></button>
+    <div class="bridge">
+      <div class="summary">
+        <div class="runLabel" id="task">系统状态</div>
+        <div id="info" role="status" aria-live="polite">正在同步板卡</div>
+        <div class="route" id="route">等待读取轨迹</div>
+      </div>
+      <div class="manual" role="group" aria-label="夹爪控制">
+        <button id="release" disabled><svg><use href="#open"/></svg><span>快速松开</span></button>
+      </div>
+    </div>
+    <div class="pad right" role="group" aria-label="取放与回收">
+      <button class="padKey" id="pickup" disabled><svg><use href="#up"/></svg><span>取机</span></button>
+      <button class="padKey" id="launch" disabled hidden><svg><use href="#fly"/></svg><span>释放</span></button>
+      <button class="padKey" id="powerOff" disabled hidden title="目视确认已夹稳后，点击允许子机断电"><svg><use href="#power"/></svg><span>子机断电</span></button>
       <button id="recover" disabled><svg><use href="#return"/></svg><span>回收</span></button>
-    </div>
-    <div class="group brakes">
-      <button id="halt" disabled><svg><use href="#stop"/></svg><span>停止发送</span></button>
-      <button id="emergency" disabled title="急停将立即开爪并回原点"><svg><use href="#abort"/></svg><span>急停 · 开爪回原点</span></button>
     </div>
   </div>
 </footer>

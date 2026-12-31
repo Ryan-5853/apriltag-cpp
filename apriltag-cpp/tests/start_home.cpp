@@ -35,7 +35,11 @@ int main(int argc,char** argv){
             return 2;
         }
         if(!st.at("startup_home").get<bool>()){
-            assert(st.at("tx_frames")==1&&st.at("auto_armed")==true);
+            assert(st.at("tx_frames")==1&&st.at("stable_ms")==0);
+            const bool automatic=st.at("config").at("auto_grasp")==1;
+            const bool guarded=automatic&&st.at("config").at("auto_grasp_guard_ms")!=0;
+            assert(st.at("auto_grasp_guard_waiting")==guarded);
+            assert(st.at("auto_armed")==(automatic&&!guarded));
             arm.enable(false);
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
             assert(arm.status().at("enabled")==false);
